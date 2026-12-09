@@ -89,6 +89,26 @@ definition -- *wave 20 cleared* -- which in endless is exactly "reached wave
 21+", and a run that was **started** past wave 20 (`--start-wave 21`) never
 claims that.
 
+Retail hurt ordering is the default (`BROTATO_RL_ORDER_HURTS=0`). Setting it
+to 1 sorts simultaneous hits for diagnostics and can change which enemy a shot
+damages. Those captures are not retail performance evidence; retain the setting
+from trace metadata when interpreting or comparing historical runs.
+
+Retail is not a deterministic function of seed and action IDs alone. Two
+1,320-row seed-1 file-action runs with identical patched-pack SHA-256,
+launcher SHA-256, settings and actions were observation-identical through tick
+1118, then disagreed at tick 1119, including the enemy damaged. The pinned
+engine's `Area2DSW::call_queries` orders monitored overlaps by RID, and RID
+comparison uses allocator addresses (`area_2d_sw.h:70-79`, `core/rid.h:70-71`).
+Evidence: `~/brotato_eval/parity_closure/repro_{a,b}/`.
+
+Keep retail ordering unchanged. Report exact replay differences, investigate
+mechanics independently, and compare repeated game runs before attributing a
+particular difference to nondeterminism. Do not widen tolerances, discard
+mismatching rows, or treat CPU/CUDA agreement as game parity. A mismatch before
+the demonstrated game-to-game split is not explained by that split.
+
+
 `--invulnerable` drives **both** sides.  Game: `DebugService.invulnerable`, read
 by `run_data.gd:556` and consumed by `player.gd:114-115 disable_hurtbox()`: the
 player's Hurtbox Area2D is disabled, so no enemy contact Hitbox and no enemy
@@ -278,19 +298,22 @@ level-up `0-4` and crate `29-30`.
 
 ### Interventions are flagged, never mixed
 
-Rows carry structured flags: `<invulnerable>` (both sides:
-`DebugService.invulnerable` in the game, `BtState.invulnerable` in the sim),
-`<stress_bonus_hp>` (the sim's `--bonus-hp`, the `demon_guide_bot_run.cpp` stress
-grant), `<start_wave=N>`, `<endless>`, `<dgb_bot>`, `<reuse_pack>`.  Game
-invulnerability and sim stress HP are **different** interventions, so they are
-never treated as equivalent parity scenarios: the aggregates are computed over
-*unflagged* rows only (`mean over unflagged rows`), and the gap table marks any
-pair that used an intervention with `!smoke-only:<flags>`.  Since the core now
-models `DebugService.invulnerable` as `BtState.invulnerable` (and `--invulnerable`
-drives both sides), an invulnerable pair IS one intervention and can be read as a
-parity scenario; `--bonus-hp` stays a sim-only stress grant.  The replay side
-reproduces it too: `replay_cpu.py` forwards `meta.config.invulnerable` (and
-`meta.config.endless`) to the harness.
+Rows carry two structured tag lists.  **Flags** are smoke *interventions*:
+`<invulnerable>` (both sides: `DebugService.invulnerable` in the game,
+`BtState.invulnerable` in the sim), `<stress_bonus_hp>` (the sim's `--bonus-hp`,
+the `demon_guide_bot_run.cpp` stress grant), `<start_wave=N>`, `<dgb_bot>`,
+`<reuse_pack>`.  Game invulnerability and sim stress HP are **different**
+interventions, so they are never treated as equivalent parity scenarios: the
+aggregates are computed over *unflagged* rows only (`mean over unflagged rows`),
+and the gap table marks any pair that used an intervention with
+`!smoke-only:<flags>`.  **Descriptors** (`<endless>`) are the run configuration
+the eval exists to measure, applied to both sides symmetrically; they are
+displayed beside the row but are never excluded from the means.  Since the core
+now models `DebugService.invulnerable` as `BtState.invulnerable` (and
+`--invulnerable` drives both sides), an invulnerable pair IS one intervention and
+can be read as a parity scenario; `--bonus-hp` stays a sim-only stress grant.
+The replay side reproduces it too: `replay_cpu.py` forwards
+`meta.config.invulnerable` (and `meta.config.endless`) to the harness.
 
 Whenever the driver owns the action it also enforces the step budget
 (`--max-steps`, the game's `BROTATO_RL_MAX_TICKS` count: every physics step,
@@ -462,7 +485,16 @@ spinning until the wall timeout.
   failure (`run_configuration_failed`, `obs_tables_missing`, `arena_never_loaded`,
   `trace_open_failed`, `autoload_timeout`, `unexpected_scene` before a run,
   `no bridge trace rows`).  Metrics are not trusted and such rows are excluded
-  from the aggregates.
+  from the aggregates.  This includes a run reaped by `run_game.sh`'s
+  **wall-clock watchdog with no summary**: the episode never reached its own end,
+  so its scored fields (`waves_reached`, `ticks`, `materials`, `level`, `kills`,
+  `death_wave`) are reported as `n/a` rather than a fabricated 0 — 0 reads as
+  "reached wave 0, died at tick 0" — and it is never aggregated.  The raw
+  partial capture is retained beside the trace as evidence (observed: a
+  level-up/crate loop that never applied an action ran 26117 of 30995 ticks and
+  was killed at 1806 s; reporting it as `bridge_warn` put a fake `waves=0` into
+  the aggregate mean).  The loop itself was an observation defect, not a budget
+  decision — see `obs_action_audit.md` (the crate clause).
 * **`policy_failure`** — the bridge summary's failure is
   `policy_inference_failed`.  In policy mode the mod fails closed: a missing
   artifact, an observation-schema mismatch, or an action the phase does not
@@ -603,9 +635,18 @@ the X server is fine:
 * `xvfb-run -a` picks a *stale* display number on a host carrying many leftover
   `/tmp/.X11-unix/X*` sockets (this one has >100): Xvfb cannot bind, dies, and the
   client gets `XOpenDisplay == NULL`.  The harness therefore passes an explicit
-  `-n <high>` (one number per episode, so parallel episodes stay apart) -- with
-  `-n 250` the same pack boots the engine (`OpenGL ES 3.0 Renderer: llvmpipe`,
-  `Brotato v1.1.14.6`).
+  `-n <high>`, derived from the run root, the harness pid and the episode tag and
+  reserved with an exclusive flock for the whole launch (a *stale* lock is fine --
+  Xvfb takes it over; only a live server is fatal) -- with `-n 250` the same pack
+  boots the engine (`OpenGL ES 3.0 Renderer: llvmpipe`, `Brotato v1.1.14.6`).
+* A number **shared** with another episode is the worse failure: `xvfb-run -n`
+  never checks that its own Xvfb came up, so the second engine attaches to the
+  first episode's server, and when the first episode ends `xvfb-run`'s
+  `kill $XVFBPID` (line 185) tears that server down under the still-running engine
+  -> `X connection to :N broken`, engine exit 1, no summary (observed: two harness
+  roots using the same `--tag-prefix` both got `display_for("eval1") == 414`; the
+  first finished and the second died at its tick 4820).  The number must therefore
+  be unique per *invocation and episode*, not per tag.
 * a full `/tmp` (Errno 122) breaks xvfb-run's Xauthority `mktemp`: the harness
   sets `TMPDIR=<run-root>/tmp` for the launcher and the build.
 
@@ -689,10 +730,17 @@ action_source: file 1800 / script 0     stale-error rows: 0     shop rows with a
 applied count and inhibit count all equal the bridge's own counters by construction.
 
 Display contention: the launcher prefers an existing `$DISPLAY`, never uses
-`xvfb-run -a`, passes an explicit `-n`, and **retries on a fresh display number**
-when the captured output shows `X11 Display is not available` -- a display that
-failed to bind otherwise looks exactly like a broken pack ("the bridge was never
-instantiated" -> parse check FAILED), which would be a false pre-land failure.
+`xvfb-run -a`, and passes an explicit `-n` for a number that is unique to this
+invocation and episode **and reserved for the whole launch** (an exclusive flock
+on `/tmp/.brotato-xvfb-<n>.lock`, so two concurrent invocations can never take the
+same number; the kernel releases it if the holder dies, so unlike X's own
+`/tmp/.X<n>-lock` it cannot go stale).  It **retries on a fresh reserved number**
+only when the captured output shows `X11 Display is not available` -- a display
+that failed to bind otherwise looks exactly like a broken pack ("the bridge was
+never instantiated" -> parse check FAILED), which would be a false pre-land
+failure.  The retry is scoped to that startup verdict: an episode that started and
+then lost its server is NOT retried, so a real fault keeps its own failed
+logs/captures and stays rejected rather than being masked as contention.
 
 ## Known limitations
 
@@ -717,8 +765,12 @@ instantiated" -> parse check FAILED), which would be a false pre-land failure.
   own core driver uses.
 * Because the two sides stop at their own `--max-seconds` tick budget
   (`BROTATO_RL_MAX_TICKS = 60*max_seconds` on the game side, the same count on
-  the sim side), a truncated pair is comparable; a run cut short is reported as
-  `stall=no_progress` on both sides rather than as a failure.
+  the sim side), a truncated pair is comparable; a run that reaches that
+  *simulated* budget ends itself with a summary (`reason=tick_budget`) and is
+  reported as `stall=no_progress` rather than as a failure.  A run the
+  **wall-clock** watchdog has to reap is different: it never reached its own end
+  and has no summary, so it is a `bridge_failure` and is excluded from the
+  aggregates (see the status list above).
 * Game metrics are aggregates over the sampled trace rows, so `--sample-every N`
   can move a "final gold/level" by up to N ticks.
 * One game process and one xvfb display per episode; the engine is reaped by

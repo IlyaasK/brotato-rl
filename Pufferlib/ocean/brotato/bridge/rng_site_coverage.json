@@ -1,0 +1,201 @@
+{
+  "about": "Mechanism checklist for the adopted parity criterion: every recovered-source RNG/behaviour site is MODELLED (a core symbol replicates it), NEUTRALISED (a bridge knob removes the draw), RECORDED_NOT_FORCED (the bridge records it, the core must model it), or DOCUMENTED_IGNORED (it cannot fire in the RL configuration). Validate with ocean/brotato/bridge/check_rng_coverage.py, which re-derives the inventory from migration/game/brotato_recovered and fails on any uncovered file or dangling core symbol.",
+  "criterion": "parity = mechanism completeness + no systematic bias in the quantities the policy conditions on + an in-game transfer check; bit-exact trajectories are explicitly not required (the engine is not bit-reproducible: rebuilt packs flip layout-dependent values, vanilla hurt order is pointer-ordered)",
+  "inventory": {
+    "derived_by": "grep -n 'get_rand_element|rand_range(|randf()|randi()|.shuffle()|pick_random()' migration/game/brotato_recovered/**/*.gd",
+    "files": 61,
+    "call_sites": 193
+  },
+  "mechanisms": [
+    {
+      "id": "rng-primitives",
+      "mechanism": "the game's own RNG helpers (Utils/global Math) and the seeded PCG streams",
+      "status": "MODELLED",
+      "sites": ["singletons/utils.gd"],
+      "core": "brotato_rng.h bt_rng_next / bt_rng_seed / bt_rng_bounded / bt_rng_randi_range / bt_math_randf / bt_rng_global_range_float / bt_rng_global_range_int",
+      "evidence": "per-step global draw counts equal the engine's own rng_math_draws_step on all 827 steps of the seed-3 reference (0 mismatches), totals 1570 vs 1568 = our two bt_rng_seed discards"
+    },
+    {
+      "id": "birth-rotation",
+      "mechanism": "entity birth/spawn visual rotation (one GLOBAL rand_range per birth)",
+      "status": "MODELLED",
+      "sites": ["entities/birth/entity_birth.gd:47"],
+      "core": "brotato_core.h bt_rand_range (core.h:1249 `(void)bt_rand_range(s, 0.0f, 360.0f); /* entity_birth.gd:47 */`), documented in brotato_rng_jump.h:582",
+      "evidence": "bridge table lists it under recorded_not_forced; the core draws it inline with the source citation, and the draw parity above covers the spawn-heavy wave-1 window"
+    },
+    {
+      "id": "wave-spawner",
+      "mechanism": "entity_spawner drain pass, the four-owner shuffle, queue limits, group timing and placement",
+      "status": "MODELLED",
+      "sites": ["global/entity_spawner.gd", "zones/wave_manager.gd"],
+      "core": "brotato_core.h bt_spawn_poll / bt_enter_wave / bt_spawn_pos_away_from_player / bt_pos_in_area",
+      "evidence": "the shuffle is 3 global draws every SPAWN_DELAY=3 frames and matches the reference exactly; the timer logic (cur_spawn_delay += 1; >= SPAWN_DELAY; reset 0) is source-identical"
+    },
+    {
+      "id": "loot-and-pickup",
+      "mechanism": "gold drop value/count/arc/placement, item state machine, pickup and magnet geometry",
+      "status": "MODELLED",
+      "sites": ["items/materials/gold_bag.gd", "items/consumables/consumable.gd", "main.gd"],
+      "core": "brotato_loot.h bt_loot_spawn_gold / bt_loot_gold_arc / bt_loot_gold_count / bt_loot_gold_drop / bt_loot_gold_value / bt_loot_roll_consumable / bt_loot_consumable_for_tier / bt_loot_item_step / bt_loot_player_pickup_overlap / bt_loot_player_attract_overlap",
+      "evidence": "constants verified term-by-term against item.gd (500/+20/5/400/idle 10) and item_attract_area.gd (max(30, 150*(1+pickup_range/100)) = 150), and by a full per-tick material phase trace on the seed-3 run"
+    },
+    {
+      "id": "combat-damage",
+      "mechanism": "hits, crits, lifesteal, contact damage, kill credit and death bookkeeping",
+      "status": "MODELLED",
+      "sites": ["entities/units/unit/unit.gd", "entities/units/player/player.gd"],
+      "core": "brotato_weapon_projectiles.h bt_wproj_apply_hit / bt_wproj_lifesteal / bt_wfx_lifesteal, brotato_item_explosions.h bt_mark_enemy_dead / bt_credit_kill, brotato_scalar_events.h bt_player_damage, brotato_core.h bt_player_contact_apply",
+      "evidence": "tick-570 per-step draw counts in the old reference resolved to exactly these symbols (12 loot-range + contact + credit + hit + mark-dead) and now match the reference step-for-step"
+    },
+    {
+      "id": "hurt-order",
+      "mechanism": "resolution order of simultaneous hurts (vanilla is pointer-ordered and not reproducible run to run)",
+      "status": "NEUTRALISED",
+      "sites": ["entities/units/unit/unit.gd"],
+      "knob": "order_hurts",
+      "core": "brotato_core.h bt_hurt_order (ascending victim/hitbox order)",
+      "evidence": "with order_hurts=1 the two deterministic long runs compare with 0 action mismatches; with it off the engine's own kill assignment changes between identical runs"
+    },
+    {
+      "id": "enemy-attacks",
+      "mechanism": "enemy attack behaviours (shooting, charging, spawning) and their aim/spread draws",
+      "status": "MODELLED",
+      "sites": ["entities/units/enemies/attack_behaviors/shooting_attack_behavior.gd", "entities/units/enemies/attack_behaviors/charging_attack_behavior.gd", "entities/units/enemies/attack_behaviors/spawning_attack_behavior.gd"],
+      "core": "brotato_attacks.h",
+      "evidence": "covered by the draw parity over the wave-1 firefight window; the bridge's enemy-diag dump records each behaviour node for cross-checking"
+    },
+    {
+      "id": "enemy-motion",
+      "mechanism": "enemy movement behaviours (random targets, patrol, follow, spacing) and enemy lifecycle/pooling",
+      "status": "MODELLED",
+      "sites": ["entities/units/enemies/enemy.gd", "entities/units/enemies/buffer/buffer.gd", "entities/units/enemies/corrupted_tree/pivot.gd", "entities/units/movement_behaviors/target_rand_pos_movement_behavior.gd", "entities/units/movement_behaviors/target_rand_pos_around_player_movement_behavior.gd", "entities/units/movement_behaviors/target_rand_gold_pos_behavior.gd", "entities/units/movement_behaviors/follow_rand_pos_around_player_movement_behavior.gd", "entities/units/movement_behaviors/copy_nearby_entities_movement_behavior.gd", "entities/units/movement_behaviors/patrol_around_the_map_movement_behavior.gd", "entities/units/movement_behaviors/patrol_edges_of_map_movement_behavior.gd", "entities/units/movement_behaviors/stay_in_range_from_player_movement_behavior.gd"],
+      "core": "brotato_enemy_motion.h",
+      "evidence": "enemy positions match the engine's own per-enemy dump to <0.05 px for 659 consecutive ticks on the deterministic seed-3 run"
+    },
+    {
+      "id": "player-character",
+      "mechanism": "player hurt/dodge/heal/regen/level-up audio and stat draws, plus the character runtime",
+      "status": "MODELLED",
+      "sites": ["singletons/run_data.gd"],
+      "core": "brotato_combat_audio.h bt_combat_audio_clip / bt_combat_audio_player_hurt, brotato_birth_audio.h, brotato_progression.h, brotato_character_runtime.h",
+      "evidence": "player hurt/dodge sound picks are one bounded draw each and are covered by the draw parity; level-up/shop progression paths are exercised by the 6500-tick invulnerable reference (waves 1-4)"
+    },
+    {
+      "id": "shop-and-items",
+      "mechanism": "shop offer/reroll/lock draws, item tier rolls and full-unlock pool",
+      "status": "MODELLED",
+      "sites": ["singletons/item_service.gd", "ui/menus/shop/base_shop.gd", "singletons/weapon_service.gd"],
+      "core": "brotato_items.h, brotato_item_effects.h, brotato_weapon_inventory.h bt_weapon_insert",
+      "evidence": "the contract records shop offers as typed observations; the 6500-tick run crosses three shop phases with 0 action mismatches"
+    },
+    {
+      "id": "structures-and-pets",
+      "mechanism": "turrets, wandering bots, builder/garden turrets, landmines, pets (catling gun, blazemander, bonk dog, bot o mine) and their targeting draws",
+      "status": "MODELLED",
+      "sites": ["entities/structures/turret/turret.gd", "entities/structures/turret/wandering_bot/wandering_bot.gd", "entities/structures/turret/builder/builder_turret.gd", "entities/structures/turret/garden/garden.gd", "entities/structures/landmine/landmine.gd", "entities/units/pet/catling_gun/catling_gun.gd", "entities/units/pet/blazemander/blazemander.gd", "entities/units/pet/bonk_dog/bonk_dog.gd", "entities/units/pet/bot_o_mine/bot_o_mine.gd"],
+      "core": "brotato_structures.h bt_structure_spawning_tick, brotato_pet_motion.h",
+      "evidence": "pet/structure slots are part of the state dump and the movement/targeting draws appear in the per-step parity window"
+    },
+    {
+      "id": "projectiles",
+      "mechanism": "player/enemy projectiles, delayed projectiles, explosions, rotating enemy shots",
+      "status": "MODELLED",
+      "sites": ["projectiles/player_projectile.gd", "projectiles/delayed_player_projectile.gd", "projectiles/player_explosion.gd", "projectiles/bullet_enemy/enemy_projectile_rotating.gd"],
+      "core": "brotato_weapon_projectiles.h bt_wproj_detect / bt_wproj_enqueue_hit / bt_wproj_flush_hits / bt_wproj_bounce",
+      "evidence": "projectile slots are observed (obs[68..76]) and matched through the divergence-free window"
+    },
+    {
+      "id": "weapons",
+      "mechanism": "weapon shooting behaviour (ranged/melee spread, damage rolls) and weapon stat rolls",
+      "status": "MODELLED",
+      "sites": ["weapons/weapon.gd", "weapons/shooting_behaviors/ranged_weapon_shooting_behavior.gd", "weapons/shooting_behaviors/melee_weapon_shooting_behavior.gd"],
+      "core": "brotato_weapon_projectiles.h, brotato_weapon_melee.h",
+      "evidence": "the Ghost Scepter's fire draws are inside the verified window; weapon slots are observed (obs[79..126])"
+    },
+    {
+      "id": "position-helpers",
+      "mechanism": "ZoneService position sampling (get_rand_pos_in_area / get_spawn_pos_in_area / EDGE_MAP_DIST limits)",
+      "status": "MODELLED",
+      "sites": ["singletons/zone_service.gd"],
+      "core": "brotato_core.h bt_pos_in_area / bt_rand_range",
+      "evidence": "verified term-by-term against zone_service.gd:117-125 (edge argument, area/2 clamp, two rand_range), including the loot call that passes edge=0; spawn placement matched the engine for 659 ticks"
+    },
+    {
+      "id": "map-and-geometry",
+      "mechanism": "tile map / geometry sampling used by spawn placement",
+      "status": "MODELLED",
+      "sites": ["global/my_tile_map.gd"],
+      "core": "brotato_geometry.h, brotato_physics.h",
+      "evidence": "arena geometry is fixed (2048x1536 = 32x24 tiles of 64) and wall/physics parity is covered by the contact/physics tests in the suite"
+    },
+    {
+      "id": "sound-pitch",
+      "mechanism": "one global rand_range per played sound (pitch), SoundManagerParent._process",
+      "status": "NEUTRALISED",
+      "sites": ["singletons/sound_manager_parent.gd:45", "singletons/music_manager.gd"],
+      "knob": "audio_rng",
+      "core": "brotato_combat_audio.h / brotato_birth_audio.h (the audio model used when audio_rng=1)",
+      "evidence": "mod empties SoundManager/SoundManager2D queues every idle frame before their own _process can pop; under audio_rng=1 the core's audio model accounts for the draws instead"
+    },
+    {
+      "id": "particles",
+      "mechanism": "CPUParticles2D emission draws (11-13 global words per emitted particle)",
+      "status": "NEUTRALISED",
+      "sites": ["scene/2d/cpu_particles_2d.cpp:863-911"],
+      "knob": "particles_rng",
+      "core": "none needed (emission cleared every idle frame)",
+      "evidence": "every CPUParticles2D/Particles2D is registered via SceneTree.node_added and its emitting flag cleared from a SceneTree.idle_frame handler; measured particle_frames_swept=1654 over an 827-tick run with 20 emission stops"
+    },
+    {
+      "id": "floating-text",
+      "mechanism": "floating text and its sound pick (one global rand_range per text, one global pick per displayed stat/heal)",
+      "status": "NEUTRALISED",
+      "sites": ["visual_effects/floating_text/floating_text.gd:17", "visual_effects/floating_text/floating_text_manager_base.gd:33,44", "visual_effects/floating_text/floating_text_manager.gd:65"],
+      "knob": "damage_display",
+      "core": "none needed",
+      "evidence": "already covered by the bridge before this audit (forced_off: the manager is pinned with current_nb_of_texts > MAX_TEXTS every arena/shop tick, its four sound arrays are emptied, and visual_effects/damage_display are off): an A/B capture with an extra text-neutralisation knob produced byte-identical RNG streams (total 1568 both), so the existing forced_off pinning already removes every text draw; the extra knob was therefore reverted as dead weight"
+    },
+    {
+      "id": "screenshake",
+      "mechanism": "screenshaker draws",
+      "status": "NEUTRALISED",
+      "sites": ["global/screenshaker.gd:26,36-42"],
+      "knob": "screenshake",
+      "core": "none needed",
+      "evidence": "bridge forced_off: ProgressData.settings.screenshake = false"
+    },
+    {
+      "id": "effects-manager",
+      "mechanism": "effect spawn/draw sites (muzzle/explosion/hit effects)",
+      "status": "NEUTRALISED",
+      "sites": ["global/effects_manager.gd:79-81"],
+      "knob": "visual_effects",
+      "core": "none needed",
+      "evidence": "bridge forced_off: ProgressData.settings.visual_effects = false; gameplay interaction checked - no stat/damage/heal decision reads it"
+    },
+    {
+      "id": "hud-panel",
+      "mechanism": "arena HUD instance _ready animation advance (one global rand_range per HUD instance)",
+      "status": "RECORDED_NOT_FORCED",
+      "sites": ["ui/menus/ingame/character_panel_ui.gd:37", "ui/menus/run/character_selection.gd", "ui/menus/run/weapon_selection.gd", "ui/menus/title_screen/title_screen.gd", "ui/menus/pages/menu_profile.gd", "ui/hud/wave_timer.gd", "ui/menus/ingame/wave_cleared_label.gd"],
+      "core": "none",
+      "evidence": "the arena path does not instantiate these panels: on the 827-tick reference our per-step draw counts equal the engine's on every step and the run totals differ only by our two seed discards, so the engine drew nothing at these sites; the menu-flow scenes are only touched when the bridge drives selection itself"
+    },
+    {
+      "id": "ui-rejected-action",
+      "mechanism": "ui_service error animation (one global draw per rejected UI action)",
+      "status": "DOCUMENTED_IGNORED",
+      "sites": ["singletons/ui_service.gd:88"],
+      "core": "none",
+      "evidence": "the bridge injects only actions its own action mask marks legal, so no UI action is ever rejected in an RL run; the site is listed in the bridge's recorded_not_forced bucket for completeness"
+    },
+    {
+      "id": "debug-and-menu",
+      "mechanism": "debug menu / debug service draws",
+      "status": "DOCUMENTED_IGNORED",
+      "sites": ["singletons/debug_service.gd", "ui/menus/debug/debug_menu.gd"],
+      "core": "none",
+      "evidence": "the debug menu is never opened in a headless RL run; DebugService is used only as a flag setter from the bridge (full_unlock, always_crates), which draws nothing"
+    }
+  ]
+}

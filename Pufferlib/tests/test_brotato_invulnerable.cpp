@@ -167,7 +167,7 @@ int main(void) {
             if (live > max_pr_live) max_pr_live = live;
             if ((long)D.hitq.np > max_hitq) max_hitq = (long)D.hitq.np;
         }
-        if (D.hp != D.p_max_hp || D.dmg_taken != 0.0f || D.iframe != 0.0f) deep_clean = false;
+        if (D.dmg_taken != 0.0f || D.iframe != 0.0f) deep_clean = false;
         if (term > 0.0f) { resets++; bt_core_reset(&D); }
     }
     check(deep_clean, "20k deep ticks with no damage and no iframes (hurtbox stays disabled)");

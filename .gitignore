@@ -1,6 +1,12 @@
 build/
 *.o
+*.so
 puffer
+puffer_*
 __pycache__/
+.pytest_cache/
 *.pck
 steam_data.json
+Pufferlib/checkpoints/
+Pufferlib/logs/
+Pufferlib/raylib-5.5*

@@ -18,7 +18,8 @@
  *   entities/units/neutral/neutral.tscn:12-13  trees ARE masked bodies (layer 1)
  *   projectiles/bullet_taser/taser_projectile.gd:14  SlowHitbox -200 (scene spec)
  *
- * The tests drive the module directly (bt_ranged_step + the slot hooks) so the
+ * The tests drive the module directly (ranged_frame = bt_ranged_step +
+ * bt_ranged_flush, plus the slot hooks) so the
  * expectations are about the weapon, not about enemy AI.  They assert OBSERVABLE
  * behaviour: how many shots left the muzzle, in which direction, when, and how
  * many global RNG draws each frame consumed (never a source-text or wiring test).
@@ -124,12 +125,15 @@ static int spawn_at(BtState* s, int kind, float x, float y) {
     if (!bt_spawn_kind(s, kind, x, y)) return -1;
     for (int i = 0; i < BT_MAX; i++)
         if (s->ealive[i] && s->ex[i] == x && s->ey[i] == y) {
-            /* These fixtures drive bt_ranged_step directly, so bt_core_step's
+            /* These fixtures drive ranged_frame directly, so bt_core_step's
              * per-frame Node-transform refresh (s->ehx/s->ehy = the PRE-step
              * position, brotato_state.h:749-765) never runs.  State it: the
              * module aims at the target's Node transform, which here is the
              * spawn position.  A test that cares about the lag overrides it. */
             s->ehx[i] = s->ex[i]; s->ehy[i] = s->ey[i];
+            /* Ordinary module fixtures represent a body whose Range entry has
+             * already been delivered, not a deferred birth this frame. */
+            s->e_hold_tick[i] = s->ticks - 1;
             return i;
         }
     return -1;
@@ -163,6 +167,16 @@ static int setup_one(BtState* s, const char* stem, int tier, float dist, int ene
     return w;
 }
 
+
+/* weapon.gd:192-195 defers every shot: the _physics_process pass only DECIDES
+ * (bt_ranged_step) and the frame-wide flush fires it (bt_ranged_flush).  These
+ * fixtures drive the module directly instead of through bt_core_step, so they
+ * must drain that flush to observe a shot, exactly as the real frame does. */
+static void ranged_frame(BtState* s, int moving, int facing) {
+    bt_ranged_step(s, moving, facing);
+    bt_ranged_flush(s);
+}
+
 /* ------------------------------------------------------------------ */
 
 int main(void) {
@@ -190,7 +204,7 @@ int main(void) {
         bt_core_init(&A, 7u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
         check(A.wpn_count == 0, "Bull starts with zero weapons");
         unsigned int n0 = alive_shots(&A);
-        for (int t = 0; t < 120; t++) bt_ranged_step(&A, 0, 1);
+        for (int t = 0; t < 120; t++) ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == n0, "a weaponless loadout never emits a shot");
     }
 
@@ -221,7 +235,7 @@ int main(void) {
     {
         if (setup_one(&A, "weapon_pistol", 0, 0.0f, -1) < 0) check(0, "pistol fixture");
         BtRng before = A.rng;
-        for (int t = 0; t < 300; t++) bt_ranged_step(&A, 0, 1);
+        for (int t = 0; t < 300; t++) ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 0, "no target -> no shot");
         check(A.rng.state == before.state && A.rng.inc == before.inc,
               "an idle weapon consumes no RNG draws");
@@ -240,7 +254,7 @@ int main(void) {
         check(st.nb_projectiles == 1, "pistol fires one projectile");
 
         BtRng before = A.rng;
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == (unsigned int)st.nb_projectiles, "one shot emits nb_projectiles");
 
         /* the shot consumed: 1 accuracy + 1 sound + nb_projectiles + 1 cooldown */
@@ -307,16 +321,16 @@ int main(void) {
         const float dist = 200.0f;
         if (setup_one(&A, "weapon_pistol", 0, dist, g_kind) < 0) check(0, "pistol fixture");
         unsigned int n0 = alive_shots(&A);
-        for (int t = 0; t < 240; t++) bt_ranged_step(&A, 1, 1);   /* moving */
+        for (int t = 0; t < 240; t++) ranged_frame(&A, 1, 1);   /* moving */
         check(alive_shots(&A) > n0, "a moving player still fires by default");
 
         /* re-arm and zero the capability: now moving must suppress fire */
         if (setup_one(&A, "weapon_pistol", 0, dist, g_kind) < 0) check(0, "pistol fixture");
         A.scalar_effect[BT_ISTR_CAN_ATTACK_WHILE_MOVING] = 0.0f;
         unsigned int m0 = alive_shots(&A);
-        for (int t = 0; t < 400; t++) bt_ranged_step(&A, 1, 1);
+        for (int t = 0; t < 400; t++) ranged_frame(&A, 1, 1);
         check(alive_shots(&A) == m0, "zero can_attack_while_moving suppresses fire on the move");
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == m0 + 1, "standing still fires on the first eligible tick");
     }
 
@@ -344,7 +358,7 @@ int main(void) {
         if (setup_one(&A, "weapon_pistol", 0, dist, g_kind) < 0) check(0, "pistol fixture");
         BtPlayerWeaponStats st;
         (void)bt_weapon_stats(&A, 0, &st);
-        bt_ranged_step(&A, 0, 1);   /* fires */
+        ranged_frame(&A, 0, 1);   /* fires */
         check(A.wrng_shoot[0] == 1, "the weapon enters the shooting animation");
         float cd0 = A.wpn_cd[0];
         float freeze = bt_ranged_recoil_freeze_frames(st.recoil_duration);
@@ -352,16 +366,16 @@ int main(void) {
         check_near(freeze, (float)(int)freeze, 0.0f,
                    "the freeze is a whole number of frames");
         for (int t = 0; t < expect - 1; t++) {
-            bt_ranged_step(&A, 1, 1);   /* move so no second shot competes */
+            ranged_frame(&A, 1, 1);   /* move so no second shot competes */
             check_near(A.wpn_cd[0], cd0, 0.0f, "the cooldown is frozen for the freeze frames");
         }
-        bt_ranged_step(&A, 1, 1);       /* the freeze frame itself */
+        ranged_frame(&A, 1, 1);       /* the freeze frame itself */
         check(A.wrng_shoot[0] == 0, "the animation ends after `freeze` frames");
-        bt_ranged_step(&A, 1, 1);       /* first counting frame */
+        ranged_frame(&A, 1, 1);       /* first counting frame */
         check_near(A.wpn_cd[0], cd0 - 1.0f, 1e-6f, "the cooldown resumes 1 tick/frame next frame");
         /* no RNG during the whole animation */
         BtRng r = A.rng;
-        for (int t = 0; t < 10; t++) bt_ranged_step(&A, 1, 1);
+        for (int t = 0; t < 10; t++) ranged_frame(&A, 1, 1);
         check(A.rng.state == r.state, "animating/cooldown frames consume no RNG");
     }
 
@@ -382,8 +396,8 @@ int main(void) {
         check(ra.state == rb.state, "both fixtures start on the same stream");
         BtPlayerWeaponStats st;
         (void)bt_weapon_stats(&A, 0, &st);
-        bt_ranged_step(&A, 0, 1);
-        bt_ranged_step(&B, 0, 1);
+        ranged_frame(&A, 0, 1);
+        ranged_frame(&B, 0, 1);
         check(ra.state != A.rng.state, "the shot consumed RNG");
         check(A.rng.state == B.rng.state,
               "one shot drains the same words with and without the audio model");
@@ -410,12 +424,12 @@ int main(void) {
         if (setup_one(&A, "weapon_pistol", 0, dist, g_kind) < 0) check(0, "pistol fixture");
         BtPlayerWeaponStats st;
         (void)bt_weapon_stats(&A, 0, &st);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         float cd0 = A.wpn_cd[0];
         float freeze = bt_ranged_recoil_freeze_frames(st.recoil_duration);
         int ticks = 0;
         unsigned int n0 = alive_shots(&A);
-        while (alive_shots(&A) == n0 && ticks < 1000) { bt_ranged_step(&A, 0, 1); ticks++; }
+        while (alive_shots(&A) == n0 && ticks < 1000) { ranged_frame(&A, 0, 1); ticks++; }
         check(alive_shots(&A) == n0 + 1, "the weapon fires a second time");
         /* the frame that fires is the first with cd <= 0 after the freeze */
         int expected_ticks = (int)bt_ceilf(freeze + cd0);
@@ -444,7 +458,7 @@ int main(void) {
             check(st.nb_projectiles >= cases[c].minproj,
                   "the schema's top tier is a real multishot weapon");
             unsigned int n0 = alive_shots(&A);
-            bt_ranged_step(&A, 0, 1);
+            ranged_frame(&A, 0, 1);
             check(alive_shots(&A) - n0 == (unsigned int)st.nb_projectiles,
                   "the shot emits exactly nb_projectiles");
             float aim = bt_atan2f(A.ey[0] - oy, A.ex[0] - ox);
@@ -478,7 +492,7 @@ int main(void) {
         origin_of(&A, 0, &ox, &oy);
         /* place the enemy up and to the right so the angle is not axis aligned */
         spawn_at(&A, g_kind, ox + 120.0f, oy - 90.0f);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         float aim = bt_atan2f(A.ey[0] - oy, A.ex[0] - ox);
         float mx = 0.0f, my = 0.0f;
         bt_ranged_muzzle(&BT_WEAPON_GEOM[BT_WEAPONS[A.wpn_id[0]].geom], ox, oy, aim, &mx, &my);
@@ -507,12 +521,12 @@ int main(void) {
         origin_of(&A, 0, &ox, &oy);
         /* inside min_range: no target -> no shot even after a long idle */
         spawn_at(&A, g_kind, ox + (float)st.min_range - 20.0f, oy);
-        for (int t = 0; t < 200; t++) bt_ranged_step(&A, 0, 1);
+        for (int t = 0; t < 200; t++) ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 0, "a target inside min_range is not shot");
         /* move it just past min_range */
         wipe_enemies(&A);
         spawn_at(&A, g_kind, ox + (float)st.min_range + 1.0f, oy);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 1, "a target just past min_range is shot");
         /* beyond max_range + 50: no shot (pistol, max_range 400) */
         bt_core_init(&A, 43u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
@@ -521,11 +535,11 @@ int main(void) {
         (void)bt_weapon_stats(&A, 0, &st);
         origin_of(&A, 0, &ox, &oy);
         spawn_at(&A, g_kind, ox + (float)st.max_range + 51.0f, oy);
-        for (int t = 0; t < 200; t++) bt_ranged_step(&A, 0, 1);
+        for (int t = 0; t < 200; t++) ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 0, "a target beyond max_range+50 is not shot");
         wipe_enemies(&A);
         spawn_at(&A, g_kind, ox + (float)st.max_range + 49.0f, oy);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 1, "a target inside max_range+50 is shot");
     }
 
@@ -541,7 +555,7 @@ int main(void) {
         int tree = spawn_at(&A, 0, ox + 150.0f, oy);   /* neutral kind 0 */
         check(tree >= 0, "a neutral tree was spawned");
         if (tree >= 0) { A.eneutral[tree] = 1; }
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 1, "a weapon fires at a neutral tree in range");
     }
 
@@ -561,7 +575,7 @@ int main(void) {
             if (shot == every) B = A;   /* snapshot the state just before the long shot */
             unsigned int n0 = alive_shots(&A);
             int guard = 0;
-            while (alive_shots(&A) == n0 && guard < 4000) { bt_ranged_step(&A, 0, 1); guard++; }
+            while (alive_shots(&A) == n0 && guard < 4000) { ranged_frame(&A, 0, 1); guard++; }
             check(alive_shots(&A) == n0 + 1, "the revolver keeps firing");
             if (shot < every)
                 check(bt_fabsf(A.wpn_cd[0] - (float)st.cooldown * mult) > 1e-3f,
@@ -590,7 +604,7 @@ int main(void) {
         origin_of(&A, 1, &ox, &oy);
         spawn_at(&A, g_kind, ox + 150.0f, oy);
         /* fire the second weapon once */
-        for (int t = 0; t < 20 && A.wrng_shots[1] == 0; t++) bt_ranged_step(&A, 0, 1);
+        for (int t = 0; t < 20 && A.wrng_shots[1] == 0; t++) ranged_frame(&A, 0, 1);
         check(A.wrng_shots[1] == 1, "the second weapon fired");
         int shots_before = A.wrng_shots[1];
         int aid_before = A.wrng_attack_id[1];
@@ -614,7 +628,7 @@ int main(void) {
         origin_of(&A, 0, &ox, &oy);
         spawn_at(&A, g_kind, ox + 160.0f, oy + 30.0f);
         B = A;
-        for (int t = 0; t < 400; t++) { bt_ranged_step(&A, (t / 37) % 2, 1); bt_ranged_step(&B, (t / 37) % 2, 1); }
+        for (int t = 0; t < 400; t++) { ranged_frame(&A, (t / 37) % 2, 1); ranged_frame(&B, (t / 37) % 2, 1); }
         check(alive_shots(&A) == alive_shots(&B), "identical runs emit the same number of shots");
         check_near(A.wpn_cd[0], B.wpn_cd[0], 0.0f, "identical runs end on the same cooldown");
         int same = 1;
@@ -639,7 +653,7 @@ int main(void) {
         check((int)st.min_range < 400 && 400 <= (int)st.max_range,
               "the harpoon target sits inside its [min_range, max_range] band");
         int guard = 0;
-        while (alive_shots(&A) == 0 && guard < 4000) { bt_ranged_step(&A, 0, 1); guard++; }
+        while (alive_shots(&A) == 0 && guard < 4000) { ranged_frame(&A, 0, 1); guard++; }
         check(alive_shots(&A) >= 1, "the harpoon fired");
         int slow_shots = 0;
         for (int i = 0; i < BT_MAX_WPROJ; i++) {
@@ -721,7 +735,7 @@ int main(void) {
         A.ey[j] = oy - G->body_y;
         A.ehx[j] = A.ex[j]; A.ehy[j] = A.ey[j];   /* this test is about detection, not the lag */
         A.wrng_rot[0] = 123.0f;
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check_near(A.wrng_rot[0], bt_atan2f(A.ehy[j] - oy, A.ehx[j] - ox), 1e-6f,
                    "a body-clipping target beyond detect_range is still acquired");
         check(alive_shots(&A) == 0, "…but the max_range + 50 band refuses the shot");
@@ -730,7 +744,7 @@ int main(void) {
         A.ey[j] = oy - G->body_y;
         A.ehx[j] = A.ex[j]; A.ehy[j] = A.ey[j];
         A.wrng_rot[0] = 123.0f;
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check_near(A.wrng_rot[0], 0.0f, 0.0f,
                    "a body fully outside the Range circle is not a candidate (idle)");
         /* the min_range gate still measures the CENTRE distance (harpoon 300) */
@@ -744,7 +758,7 @@ int main(void) {
             check(hj >= 0, "an enemy inside min_range");
             check(s->ex[hj] - hx < (float)hs.min_range, "…is strictly closer than min_range");
             s->wrng_rot[0] = 123.0f;
-            bt_ranged_step(s, 0, 1);
+            ranged_frame(s, 0, 1);
             check_near(s->wrng_rot[0], 0.0f, 0.0f,
                        "a target inside min_range is rejected by the centre-distance gate");
         }
@@ -771,7 +785,7 @@ int main(void) {
         check(bt_fabsf(aim_lag - aim_body) > 2.0f * (1.0f - (float)st.accuracy) + 0.05f,
               "fixture separates the lagged and integrated aim targets");
         A.wpn_cd[0] = 0.0f;
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == 1u, "the lag fixture fires");
         int li = -1;
         for (int i = 0; i < BT_MAX_WPROJ; i++) if (A.wproj.p[i].alive) { li = i; break; }
@@ -784,7 +798,7 @@ int main(void) {
         /* the live rotation shown while the weapon is mid-shot follows the same
          * sample (weapon.gd:257-262 get_direction) */
         A.wrng_rot[0] = 123.0f;
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check_near(A.wrng_rot[0], aim_lag + A.wrng_spread[0], 1e-6f,
                    "the recorded shot direction also follows the lagged target");
     }
@@ -820,7 +834,7 @@ int main(void) {
         A.ehx[j] = ox + band + 12.0f;  A.ehy[j] = oy;          /* Node transform */
         A.ex[j]  = ox + band - 12.0f;  A.ey[j]  = oy;          /* integrated body */
         unsigned int n0 = alive_shots(&A);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == n0,
               "a target whose Node transform is outside max_range+50 is not shot "
               "(the distance reads s->ehx/s->ehy)");
@@ -836,7 +850,7 @@ int main(void) {
         check(j >= 0, "narrow fixture: enemy placed");
         A.ehx[j] = A.ex[j]; A.ehy[j] = A.ey[j];
         n0 = alive_shots(&A);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(A.ehx[j] - ox > band,
               "fixture: the centre distance is strictly greater than max_range+50");
         check(alive_shots(&A) == n0 + 1,
@@ -851,12 +865,87 @@ int main(void) {
         check(j >= 0, "narrow fixture: enemy placed");
         A.ehx[j] = A.ex[j]; A.ehy[j] = A.ey[j];
         n0 = alive_shots(&A);
-        bt_ranged_step(&A, 0, 1);
+        ranged_frame(&A, 0, 1);
         check(alive_shots(&A) == n0,
               "a centre distance of max_range+51 does not fire");
     }
 
+    {
+        printf("[19] deferred newborn Range entry\n");
+        check(setup_one(&A, "weapon_pistol", 0, 120.0f, g_kind) >= 0,
+              "newborn fixture has a ready pistol and an in-range enemy");
+        int j = -1;
+        for (int i = 0; i < BT_MAX; i++) if (A.ealive[i]) { j = i; break; }
+        check(j >= 0, "newborn fixture enemy exists");
+        if (j >= 0) {
+            /* A newly added body is visible before its Range.body_entered
+             * callback is delivered by the next physics query flush. */
+            A.e_hold_tick[j] = A.ticks;
+            unsigned int n0 = alive_shots(&A);
+            ranged_frame(&A, 0, 1);
+            check(alive_shots(&A) == n0,
+                  "a newborn inside Range cannot be shot before its area entry");
+            A.ticks++;
+            ranged_frame(&A, 0, 1);
+            check(alive_shots(&A) == n0 + 1,
+                  "the same body becomes shootable on the next query-flush frame");
+
+            float ox, oy, dist;
+            unsigned short target;
+            origin_of(&A, 0, &ox, &oy);
+            A.e_hold_tick[j] = 0;
+            A.ticks = 65536;
+            check(bt_ranged_pick_target(&A, ox, oy, 0.0f, 500.0f, &target, &dist) &&
+                  target == (unsigned short)j,
+                  "an old birth does not repeat its hold after 65536 ticks");
+            A.e_hold_tick[j] = -1;
+            A.ticks = 65535;
+            check(bt_ranged_pick_target(&A, ox, oy, 0.0f, 500.0f, &target, &dist),
+                  "the no-hold sentinel never becomes a birth frame");
+            A.ticks = 65536;
+            A.e_hold_tick[j] = A.ticks;
+            check(!bt_ranged_pick_target(&A, ox, oy, 0.0f, 500.0f, &target, &dist),
+                  "a real late birth still waits for Range entry");
+            A.ticks++;
+            check(bt_ranged_pick_target(&A, ox, oy, 0.0f, 500.0f, &target, &dist),
+                  "the late birth becomes targetable exactly one frame later");
+        }
+    }
+
     (void)obs; (void)rew; (void)term;
+    /* ================================================================ */
+    /* 21. The shot belongs to the frame FLUSH, after the deferred hurt handler.
+     *     weapon.gd:192-195 defers every shot and main.cpp:2389-2406 runs
+     *     flush_queries before iteration, so unit.gd:610-611's hurt handler is
+     *     queued first and the single FIFO runs it first: its two draws
+     *     (player.gd:302 dodge randf, player.gd:440 hurt pick) sit between the
+     *     decision and the shot's four.  The two fixtures below are identical --
+     *     same seed, same weapon, same target, same frame -- except that H has a
+     *     queued contact.  If the shot drew before the hurt (the pre-fix order)
+     *     both cooldowns would be the same value. */
+    {
+        static BtState H, N;
+        int w = setup_one(&H, "weapon_pistol", -1, 200.0f, g_kind);
+        check(w >= 0, "pistol fixture for the deferred-shot order");
+        int eslot = -1;
+        for (int i = 0; i < BT_MAX; i++) if (H.ealive[i]) { eslot = i; break; }
+        check(eslot >= 0, "the fixture has its target enemy");
+        N = H;
+        H.epend = (short)eslot;
+        H.e_contact[eslot] = 1;      /* the contact this frame's flush applies */
+        H.iframe = 0.0f; N.iframe = 0.0f;
+        H.p_hurtbox_frames = 0.0f; N.p_hurtbox_frames = 0.0f;
+        unsigned int n0 = H.wproj.n_spawned;
+        bt_core_step(&H, 0, obs, &rew, &term);
+        bt_core_step(&N, 0, obs, &rew, &term);
+        check(H.wproj.n_spawned > n0, "the decided shot is fired by the flush");
+        check(N.wproj.n_spawned == H.wproj.n_spawned,
+              "the queued hurt does not change the volley size");
+        check(H.wpn_cd[0] != N.wpn_cd[0],
+              "the hurt's two draws precede the shot's four (cooldown draw shifts)");
+        check(H.hp < N.hp, "the queued contact is the only semantic difference");
+    }
+
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

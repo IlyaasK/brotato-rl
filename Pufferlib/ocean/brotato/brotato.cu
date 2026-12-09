@@ -104,6 +104,7 @@ typedef float obs_t;
 static inline unsigned short bt_character_id_from_name(const char* name) { (void)name; return 0xFFFFu; }
 static inline unsigned short bt_weapon_id_from_name(const char* name) { (void)name; return 0xFFFFu; }
 static inline const char* bt_stat_display_name(int stat) { (void)stat; return "?"; }
+static inline const char* bt_character_token(unsigned short id) { (void)id; return "?"; }
 #endif
 
 #define NUM_ATNS 1
@@ -601,11 +602,23 @@ void puf_log(Log* log, Dict* out) {
 // ---------------------------------------------------------------------------
 // Renderer. D2H-snapshots env 0's BtState and draws it with raylib. Fully
 // implemented (never a silent no-op): arena, enemies, projectiles, consumables,
-// player, HUD and the shop / level-up overlay. No textures are loaded, and shop
-// offers are labelled by canonical kind/id + tier/price rather than by name: the
-// generated tables keep their `name`/`id`/`icon` fields behind BT_HOST_ONLY,
-// which the device pass expands away, and nvcc parses host function bodies in
-// that pass too.
+// player, HUD and the shop / level-up overlay.
+//
+// Every drawn transform comes from live BtState, never from a cosmetic
+// constant: equipped weapons use the source attach ring + the live firing pose
+// (bt_melee_origin/bt_melee_anim/bt_melee_visual for melee, bt_ranged_origin +
+// wrng_rot + bt_ranged_sprite_offset for ranged), the player uses this run's
+// character appearance layers and the movement-direction flip, enemies use
+// ekind/ex/ey with the kind-class (enemy/elite/boss) marker + LifeBar and the
+// edying fade, and the attack phases (ewind telegraph, echarge dash) are shown
+// from the sim so a legitimately stationary charger is not read as broken.
+// What is NOT available: the tables keep `name`/`id`/`icon` behind
+// BT_HOST_ONLY (erased in the device pass, which also parses host bodies), so
+// shop offers are labelled by canonical kind/id + tier/price instead of by
+// name, HUD markers by canonical weapon id; and no per-entity AnimationPlayer
+// clip data exists in the numeric core, so sprites are static frames. Art is
+// optional and never shipped: with BROTATO_ASSETS unset everything falls back
+// to the primitive shapes below.
 // ---------------------------------------------------------------------------
 #ifndef BT_WINDOW
 #define BT_WINDOW 960
@@ -618,71 +631,7 @@ void puf_log(Log* log, Dict* out) {
 // single-threaded so one static snapshot buffer is enough.
 static BtState g_render_state;
 
-// Optional real-game sprites. Point BROTATO_ASSETS at a local directory holding
-// `kind_paths.txt` / `weapon_paths.txt` (one PNG path per BT kind / weapon id,
-// empty line = none) and a `game/` copy of the recovered project for the fixed
-// sprites. No game art ships with the repo: without BROTATO_ASSETS the viewer
-// draws the primitive shapes below.
-typedef struct {
-    int on;
-    Texture2D kind[BT_NKINDS];
-    Texture2D weapon[BT_NWEAPONS];
-    Texture2D potato, legs, eyes, mouth, ear_b, ear_f, tail;
-    Texture2D material, fruit, box, bullet, bullet_enemy;
-} BtSprites;
-static BtSprites g_spr;
-
-static Texture2D bt_spr_load(const char* path) {
-    Texture2D t = {0};
-    if (path && path[0] && FileExists(path)) {
-        t = LoadTexture(path);
-        SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
-    }
-    return t;
-}
-
-static void bt_spr_load_list(const char* dir, const char* file, Texture2D* out, int n) {
-    FILE* f = fopen(TextFormat("%s/%s", dir, file), "r");
-    if (!f) return;
-    char line[1024];
-    for (int i = 0; i < n && fgets(line, sizeof(line), f); i++) {
-        line[strcspn(line, "\r\n")] = 0;
-        out[i] = bt_spr_load(line);
-    }
-    fclose(f);
-}
-
-static void bt_spr_init(void) {
-    const char* dir = getenv("BROTATO_ASSETS");
-    if (!dir || !dir[0]) return;
-    bt_spr_load_list(dir, "kind_paths.txt", g_spr.kind, BT_NKINDS);
-    bt_spr_load_list(dir, "weapon_paths.txt", g_spr.weapon, BT_NWEAPONS);
-#define BT_SPR(field, rel) g_spr.field = bt_spr_load(TextFormat("%s/game/%s", dir, rel))
-    BT_SPR(potato, "entities/units/player/potato.png");
-    BT_SPR(legs, "entities/units/player/legs.png");
-    BT_SPR(eyes, "items/characters/demon/demon_eyes.png");
-    BT_SPR(mouth, "items/characters/demon/demon_mouth.png");
-    BT_SPR(ear_b, "items/characters/demon/demon_ear_back.png");
-    BT_SPR(ear_f, "items/characters/demon/demon_ear_front.png");
-    BT_SPR(tail, "items/characters/demon/demon_tail.png");
-    BT_SPR(material, "items/materials/material_0000.png");
-    BT_SPR(fruit, "items/consumables/fruit/fruit.png");
-    BT_SPR(box, "items/consumables/item_box/item_box.png");
-    BT_SPR(bullet, "projectiles/bullet_ghost_scepter/bullet_scepter_0000.png");
-    BT_SPR(bullet_enemy, "projectiles/bullet_enemy/bullet_enemy.png");
-#undef BT_SPR
-    g_spr.on = g_spr.potato.id != 0;
-}
-
-// Draw a texture centred at screen (x, y), scaled by sc, rotated (degrees),
-// optionally mirrored horizontally.
-static void bt_spr_draw(Texture2D t, float x, float y, float sc, float deg, int flip, Color tint) {
-    if (t.id == 0) return;
-    float w = (float)t.width, h = (float)t.height;
-    Rectangle src = {0, 0, flip ? -w : w, h};
-    Rectangle dst = {x, y, w * sc, h * sc};
-    DrawTexturePro(t, src, dst, (Vector2){w * sc * 0.5f, h * sc * 0.5f}, deg, tint);
-}
+#include "brotato_sprites.h"
 
 void puf_render(Env* env) {
     (void)env;
@@ -702,7 +651,12 @@ void puf_render(Env* env) {
     }
 
     if (!g_gpu.render_open) {
-        InitWindow(BT_WINDOW, BT_HEIGHT, "Brotato RL (CUDA)");
+        /* The title names the character this batch actually steps (BtState is
+         * already snapshotted above), never a fixed profile. */
+        char title[96];
+        snprintf(title, sizeof(title), "Brotato RL (CUDA) - %s",
+                 bt_character_token(bt_render_char(&s)));
+        InitWindow(BT_WINDOW, BT_HEIGHT, title);
         SetTargetFPS(60);
         bt_spr_init();
         g_gpu.render_open = 1;
@@ -732,21 +686,81 @@ void puf_render(Env* env) {
     }
 
     for (int i = 0; i < BT_MAX; i++) {
-        if (!s.ealive[i] && !s.edying[i]) continue;
+        int alive = s.ealive[i] ? 1 : 0;
+        int dying = s.edying[i] ? 1 : 0;
+        if (!alive && !dying) continue;
         int k = (int)s.ekind[i];
-        if (g_spr.on && k >= 0 && k < BT_NKINDS && g_spr.kind[k].id != 0) {
-            Color tint = s.edying[i] ? (Color){255, 255, 255, 110} : WHITE;
-            bt_spr_draw(g_spr.kind[k], s.ex[i] * sc, s.ey[i] * sc, sc, 0.0f,
-                        s.px < s.ex[i], tint);
-            continue;
+        /* Class comes from the kind table (0 enemy, 1 elite, 2 boss) -- the same
+         * bt_kind_class the sim uses; neutrals (trees) are always class 0. */
+        int cls = s.eneutral[i] ? 0 : bt_kind_class(k);
+        float exs = s.ex[i] * sc, eys = s.ey[i] * sc;
+        /* A killed node keeps its slot (and its position, drifting on the death
+         * knockback) for the observable death window while the game fades the
+         * `death` clip; edying[i] is that window's countdown, so the tint fades
+         * with it instead of a fixed alpha. */
+        int alpha = 255;
+        if (dying && !alive) {
+            float f = (float)s.edying[i] / (float)BT_POOL_DEATH_FRAMES;
+            if (f < 0.0f) f = 0.0f;
+            if (f > 1.0f) f = 1.0f;
+            alpha = 60 + (int)(195.0f * f);
         }
-        if (!s.ealive[i]) continue;
-        Color c = s.eelite[i] ? (Color){240, 120, 60, 255}
-                : s.ekind[i] == 2 ? (Color){200, 70, 90, 255}
-                : s.ekind[i] == 1 ? (Color){170, 90, 110, 255}
-                                  : (Color){140, 110, 120, 255};
-        DrawCircle((int)(s.ex[i] * sc), (int)(s.ey[i] * sc),
-                   s.eelite[i] ? 16 : 10, c);
+        Texture2D sprite = {0};
+        if (s.eneutral[i]) {
+            if (k >= 0 && k < BT_NNEUTRALS) sprite = g_spr.neutral[k];
+        } else if (k >= 0 && k < BT_NKINDS) {
+            sprite = g_spr.kind[k];
+        }
+        if (g_spr.on && sprite.id != 0) {
+            bt_spr_draw(sprite, exs, eys, sc, 0.0f, s.px < s.ex[i],
+                        (Color){255, 255, 255, (unsigned char)alpha});
+        } else if (alive) {
+            Color c = cls == 2 ? (Color){200, 70, 90, (unsigned char)alpha}
+                    : cls == 1 ? (Color){240, 120, 60, (unsigned char)alpha}
+                               : (Color){140, 110, 120, (unsigned char)alpha};
+            DrawCircle((int)exs, (int)eys, cls ? 16 : 10, c);
+        } else {
+            continue;   /* dying sprite with no art: nothing to draw */
+        }
+        if (!alive) continue;
+        /* Stronger units are marked from their kind class and carry the source's
+         * own boss/elite LifeBar (boss.gd `life_bar`, hp/max_hp the sim already
+         * keeps). Without this every stronger enemy looked like a plain one. */
+        if (cls != 0) {
+            int boss = (cls == 2);
+            DrawCircleLines((int)exs, (int)eys, (int)(sc * (boss ? 58.0f : 44.0f)),
+                            boss ? (Color){225, 70, 85, 170} : (Color){240, 145, 70, 170});
+            if (s.emax[i] > 0.0f) {
+                float frac = s.ehp[i] / s.emax[i];
+                if (frac < 0.0f) frac = 0.0f;
+                if (frac > 1.0f) frac = 1.0f;
+                float bw = boss ? 58.0f : 40.0f;
+                int by = (int)eys - (boss ? 38 : 30);
+                DrawRectangle((int)(exs - bw * 0.5f), by, (int)bw, 4, (Color){28, 28, 32, 210});
+                DrawRectangle((int)(exs - bw * 0.5f), by, (int)(bw * frac), 4,
+                              boss ? (Color){228, 72, 82, 240} : (Color){242, 155, 72, 240});
+            }
+        }
+        /* Charge state straight from the sim, never inferred from the sprite:
+         * charging_attack_behavior sets _can_move = false for the whole windup
+         * (bt_core's `ewind == 1`; 0.2 s for the DLC anglerfish) and then dashes
+         * on the locked direction (`echarge > 0` + echarge_dx/dy). Drawing those
+         * two phases is what keeps a legitimately stationary telegraph from
+         * reading as a frozen/broken enemy. */
+        if (s.ebeh[i] == BT_BEH_CHARGE) {
+            if (s.ewind[i] == 1) {
+                DrawCircleLines((int)exs, (int)eys, (int)(sc * 42.0f), (Color){255, 214, 96, 220});
+                float tx = s.echarge_dx[i], ty = s.echarge_dy[i];
+                if (tx == 0.0f && ty == 0.0f) { tx = s.px - s.ex[i]; ty = s.py - s.ey[i]; }
+                float len = sqrtf(tx * tx + ty * ty);
+                if (len > 1.0f)
+                    DrawLine((int)exs, (int)eys,
+                             (int)(exs + tx / len * 48.0f * sc),
+                             (int)(eys + ty / len * 48.0f * sc), (Color){255, 214, 96, 190});
+            } else if (s.echarge[i] > 0.0f) {
+                DrawCircleLines((int)exs, (int)eys, (int)(sc * 30.0f), (Color){255, 120, 60, 210});
+            }
+        }
     }
     for (int i = 0; i < BT_MAX_PROJ; i++) {
         if (!s.pralive[i]) continue;
@@ -790,25 +804,75 @@ void puf_render(Env* env) {
     }
 
     if (g_spr.on) {
-        /* Demon: potato body + legs + the character's appearance layers, the
-         * same stacking order as the player scene (back ear/tail behind). */
+        /* Player = shared potato body/legs + THIS run's character appearance
+         * layers, in the source's appearance-depth order (player.gd
+         * apply_items_effects): tail/back accessory behind, body, then mouth,
+         * eyes and the front accessory. The sprites mirror on the movement
+         * direction exactly like player.gd update_animation (scale.x sign), so
+         * `player_facing` drives the flip. */
         float x = s.px * sc, y = s.py * sc;
-        int flip = 0;
-        bt_spr_draw(g_spr.tail, x, y, sc, 0.0f, flip, WHITE);
-        bt_spr_draw(g_spr.ear_b, x, y, sc, 0.0f, flip, WHITE);
+        int flip = s.player_facing < 0 ? 1 : 0;
+        unsigned short cid = bt_render_char(&s);
+        bt_spr_draw(g_spr.chr_tail[cid], x, y, sc, 0.0f, flip, WHITE);
+        bt_spr_draw(g_spr.chr_back[cid], x, y, sc, 0.0f, flip, WHITE);
         bt_spr_draw(g_spr.legs, x, y + 18.0f * sc, sc, 0.0f, flip, WHITE);
         bt_spr_draw(g_spr.potato, x, y, sc, 0.0f, flip, WHITE);
-        bt_spr_draw(g_spr.eyes, x, y, sc, 0.0f, flip, WHITE);
-        bt_spr_draw(g_spr.mouth, x, y, sc, 0.0f, flip, WHITE);
-        bt_spr_draw(g_spr.ear_f, x, y, sc, 0.0f, flip, WHITE);
-        /* Owned weapons on the game's ring around the player. */
+        bt_spr_draw(g_spr.chr_mouth[cid], x, y, sc, 0.0f, flip, WHITE);
+        bt_spr_draw(g_spr.chr_eyes[cid], x, y, sc, 0.0f, flip, WHITE);
+        bt_spr_draw(g_spr.chr_front[cid], x, y, sc, 0.0f, flip, WHITE);
+        /* Owned weapons, placed by the SIM's own transform instead of a fixed
+         * ring. Both kinds sit where weapons_container.gd puts them:
+         *   origin = player + Weapons(0,-24) + Attach<i> - scene Attach offset
+         * (bt_melee_origin / bt_ranged_origin, i.e. the weapon node's
+         * global_position), and the drawn sprite is the scene Sprite node at
+         * that root:
+         *   melee:  position and rotation are the live swing tween values
+         *           (bt_melee_anim via bt_melee_visual / wpn_melee_rot); idle
+         *           faces the player's facing (weapon.gd _idle_angle);
+         *   ranged: rotation is the live aim (wrng_rot: target direction, or
+         *           0/PI idle) and the recoil tween's Sprite displacement
+         *           (bt_ranged_sprite_offset) rides that rotation.
+         * Sprite.offset is applied in the sprite's own frame in the source, so
+         * the centre is root + R(angle) * (position + offset). */
         int nw = (int)s.wpn_count;
         for (int w = 0; w < nw && w < BT_SLOTS; w++) {
             unsigned short wid = s.wpn_id[w];
-            if (wid >= BT_NWEAPONS || g_spr.weapon[wid].id == 0) continue;
-            float a = -1.5707963f + 6.2831853f * (float)w / (float)(nw > 0 ? nw : 1);
-            bt_spr_draw(g_spr.weapon[wid], x + cosf(a) * 55.0f * sc, y + sinf(a) * 55.0f * sc,
-                        sc, 0.0f, 0, WHITE);
+            if (wid == BT_WEAPON_NONE || wid >= BT_NWEAPONS) continue;
+            Texture2D tex = g_spr.weapon[wid];
+            if (tex.id == 0) continue;
+            const BtWeaponGeom* G = &BT_WEAPON_GEOM[BT_WEAPONS[wid].geom];
+            float rx, ry;
+            if (BT_WEAPONS[wid].kind == BT_WEAPON_KIND_MELEE) {
+                bt_melee_origin(&s, nw, w, G, &rx, &ry);
+                float px = G->sprite_x, py = G->sprite_y, rot = 0.0f, phi;
+                if (s.wpn_melee_shooting[w]) {
+                    int hit_on = 0, phase = 0;
+                    bt_melee_anim(&s, w, (int)s.wpn_melee_anim[w], G, &px, &py,
+                                  &rot, &hit_on, &phase);
+                    phi = s.wpn_melee_rot[w];
+                } else {
+                    /* Idle: weapon.gd _idle_angle - 0 facing right, PI left. */
+                    phi = (s.player_facing < 0) ? BT_PI : 0.0f;
+                }
+                /* Sprite.position lives in the weapon root frame (rotated by phi);
+                 * Sprite.offset lives in the Sprite node's own frame, so it is
+                 * rotated by phi + the tween's sprite rotation. */
+                float cp = cosf(phi), sp = sinf(phi);
+                float cr = cosf(phi + rot), sr = sinf(phi + rot);
+                float cx = rx + cp * px - sp * py + cr * G->sprite_off_x - sr * G->sprite_off_y;
+                float cy = ry + sp * px + cp * py + sr * G->sprite_off_x + cr * G->sprite_off_y;
+                bt_spr_draw(tex, cx * sc, cy * sc, sc, (phi + rot) * 57.2957795f, 0, WHITE);
+            } else {
+                bt_ranged_origin(&s, nw, w, G, &rx, &ry);
+                float rot = s.wrng_rot[w];
+                float dx = 0.0f, dy = 0.0f;
+                bt_ranged_sprite_offset(&s, w, &dx, &dy);
+                float lx = G->sprite_x + G->sprite_off_x + dx;
+                float ly = G->sprite_y + G->sprite_off_y + dy;
+                float c = cosf(rot), sn = sinf(rot);
+                bt_spr_draw(tex, (rx + c * lx - sn * ly) * sc,
+                            (ry + sn * lx + c * ly) * sc, sc, rot * 57.2957795f, 0, WHITE);
+            }
         }
     } else {
         DrawCircle((int)(s.px * sc), (int)(s.py * sc), 14, (Color){235, 210, 120, 255});
@@ -816,21 +880,25 @@ void puf_render(Env* env) {
                         (Color){235, 210, 120, 60});
     }
 
-    /* Equipped weapons: the melee swing surface is the exact source tween
-     * geometry from bt_melee_visual (origin/rotation for the current swing
-     * frame), bright while the hit window is open, and each owned slot gets a
-     * HUD marker. The CUDA pass compiles the numeric-only tables, so markers are
-     * labelled by canonical id, exactly like the item offers below. */
+    /* Melee swing surface: the exact source tween geometry from bt_melee_visual
+     * (offset and rotation for the current swing frame), drawn AT THE WEAPON
+     * ROOT the visual offset is measured from, bright while the hit window is
+     * open; each owned slot also gets a HUD marker. The CUDA pass compiles the
+     * numeric-only tables, so markers are labelled by canonical id, exactly like
+     * the item offers below. */
     for (int i = 0; i < (int)s.wpn_count && i < BT_SLOTS; i++) {
         unsigned short wid = s.wpn_id[i];
+        if (wid == BT_WEAPON_NONE || wid >= BT_NWEAPONS) continue;
         if (s.wpn_melee_shooting[i]) {
-            float ox = 0.0f, oy = 0.0f, rot = 0.0f;
+            float ox = 0.0f, oy = 0.0f, rot = 0.0f, rx, ry;
             bt_melee_visual(&s, i, &ox, &oy, &rot);
-            float sx = (float)(s.px + ox) * sc;
-            float sy = (float)(s.py + oy) * sc;
+            bt_melee_origin(&s, (int)s.wpn_count, i, &BT_WEAPON_GEOM[BT_WEAPONS[wid].geom],
+                            &rx, &ry);
+            float sx = (float)(rx + ox) * sc;
+            float sy = (float)(ry + oy) * sc;
             Color wc = s.wpn_melee_hit_on[i] ? (Color){255, 240, 160, 220} : (Color){200, 200, 210, 120};
-            DrawRectanglePro((Rectangle){sx, sy, 34.0f, 6.0f}, (Vector2){0, 3},
-                             rot * 57.2957795f, wc);
+            DrawRectanglePro((Rectangle){sx - 17.0f, sy - 3.0f, 34.0f, 6.0f},
+                             (Vector2){17, 3}, rot * 57.2957795f, wc);
         }
         int bx = BT_WINDOW - 34 - i * 28, by = BT_HEIGHT - 34;
         DrawRectangleLines(bx - 11, by - 11, 22, 22,
@@ -840,7 +908,8 @@ void puf_render(Env* env) {
     }
 
     DrawText(TextFormat("wave %d/%d", s.wave, BT_WAVES), 12, 10, 24, RAYWHITE);
-    DrawText(TextFormat("%.0fs  char %d", s.time_left, (int)s.character), 12, 38, 20, GRAY);
+    DrawText(TextFormat("%.0fs  char %s", s.time_left, bt_character_token(bt_render_char(&s))),
+             12, 38, 20, GRAY);
     DrawText(TextFormat("kills %d", s.kills), 200, 10, 24, (Color){240, 200, 120, 255});
     DrawText(TextFormat("hp %.0f/%.0f", s.hp, s.max_hp), 200, 38, 20,
              s.hp < s.max_hp * 0.35f ? (Color){240, 90, 90, 255} : RAYWHITE);

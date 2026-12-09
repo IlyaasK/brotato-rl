@@ -172,6 +172,67 @@ int main(void) {
               "the body did move during the step (the sample is not the integrated position)");
     }
 
+    printf("[4] stopped observation precedes collision re-enable at exact zero\n");
+    {
+        bt_core_init(&A, 94u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+        A.n_live_groups = 0;
+        int k = bt_reserve_slot(&A);
+        bt_spawn_kind_at(&A, k, chaser, A.px + 20.0f, A.py, 0);
+        A.espd[k] = 0.0f;
+        A.iframe = 0.0f;
+        A.p_hurtbox_frames = 1.0f;
+        check(!bt_player_contact_probe(&A, k),
+              "Timer.is_stopped can be true while the deferred shape remains disabled");
+        bt_core_step(&A, 0, obs, &rew, &term);
+        check(bt_player_contact_probe(&A, k),
+              "the Timer timeout permits contacts on the following query");
+    }
+
+    printf("[5] every reported pair gets its own hit_something aftermath\n");
+    {
+        bt_core_init(&A, 95u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+        A.n_live_groups = 0;
+        A.wave = 1;
+        A.iframe = 0.0f;
+        A.regen = 0.0f; A.regen_timer = bt_regen_period(0.0f);
+        A.p_hurtbox_frames = 0.0f;
+        int k1 = bt_reserve_slot(&A);
+        bt_spawn_kind_at(&A, k1, chaser, A.px + 20.0f, A.py, 0);
+        int k2 = bt_reserve_slot(&A);
+        bt_spawn_kind_at(&A, k2, chaser, A.px + 24.0f, A.py, 0);
+        A.espd[k1] = 240.0f;
+        A.espd[k2] = 240.0f;
+        A.edecay[k1] = 0.0f;
+        A.edecay[k2] = 0.0f;
+        check(contact_dist(&A, k1, A.ex[k1], A.ey[k1]) < 0.0f &&
+                  contact_dist(&A, k2, A.ex[k2], A.ey[k2]) < 0.0f,
+              "both enemies' Hitboxes overlap the player Hurtbox at the same step");
+
+        bt_core_step(&A, 0, obs, &rew, &term);   /* the pairs form here */
+        check(A.e_contact[k1] && A.e_contact[k2],
+              "the probe records EVERY reported pair, not only the lowest slot");
+        check(A.epend == k1, "the lowest slot stays the damage path");
+
+        float hp_before = A.hp;
+        bt_core_step(&A, 0, obs, &rew, &term);   /* the deferred flush lands here */
+        bt_decay_t want = bt_add_decaying_speed((int)(-bt_maxf(BT_ENEMY_HIT_DECAY_MIN, 240.0f * BT_ENEMY_HIT_DECAY_PCT)), 240.0f, 0.0f);
+        /* The expectation is the raw add for the CURRENT order (the flush after
+         * the enemy pass).  If the hurt delivery ever moves to the frame
+         * boundary, this frame's enemy pass steps the fresh negative slow once by
+         * BT_DECAY_STEP_NEG (core.h:7161-7163): add
+         * `want = bt_decay_minf(want + BT_DECAY_STEP_NEG, 0)` (measured with
+         * shadow counters: exactly one effective slow per enemy per frame, raw
+         * -200 -> actual -195; `want` must then stay bt_decay_t, since as a float
+         * the stepped value is not float-exact and the equality fails on
+         * precision).  That landing was tried and rejected: it regresses every
+         * capture in the acceptance sweep (610->597, 854->286, 1119->1039,
+         * 280->279) even though it fixes the Knight row-492 roll. */
+        check(A.hp == hp_before - 1.0f, "exactly one damage event lands (one hitbox hit lands)");
+        check(A.edecay[k1] == want && A.edecay[k2] == want,
+              "both enemies take the decaying slow, including the i-frame-gated one");
+        check(!A.e_contact[k1] && !A.e_contact[k2], "the reported set is consumed once");
+    }
+
     if (g_failures) {
         printf("test_brotato_contact_timing: %d/%d checks FAILED\n", g_failures, g_checks);
         return 1;

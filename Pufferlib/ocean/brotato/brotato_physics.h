@@ -315,6 +315,12 @@ typedef struct BtPhysPair {
     unsigned char a, b;          /* source body indices 0..195, a < b */
     unsigned char contact_count; /* 0..BT_PHYS_MAX_CONTACTS */
     unsigned char collided;     /* narrowphase found overlap in setup() */
+    /* Creation stamp: the solver iterates live pairs NEWEST-FIRST, reproducing the
+     * engine's prepended pair list.  MEASURED (retail_order/s1 replay): iterating
+     * newest-first moves that capture's first divergence 610 -> 629 while no other
+     * capture in the acceptance sweep regresses; iterating by pair index (the
+     * previous behaviour) walks away at 610.  Full sweep table in the artifact. */
+    unsigned int born;
 } BtPhysPair;
 
 /* Space2DSW + Step2DSW relevant subset.
@@ -329,6 +335,7 @@ typedef struct BtPhysPair {
 typedef struct BtPhysWorld {
     BtPhysicsBody bodies[BT_PHYS_MAX_BODIES];
     int body_count;
+    unsigned int born_counter;  /* monotone source of BtPhysPair::born */
     /* Compact contact-cache pool (see BT_PHYS_PAIR_POOL):
      *   pair_map[pair_index]   pool slot of a live pair, or BT_PHYS_PAIR_FREE
      *   pool_free[pool_free_n-1] LIFO of unused slots (deterministic order)
@@ -834,13 +841,39 @@ BT_HD static inline int bt_phys_narrowphase(
     *r_collided = 1;
     if (!need_points) return 0; /* callback == null: collide only */
 
-    /* supports_A: circle support along -best_axis */
-    sa = bt_v2mul(s.best_axis, -ra);
+    /* supports_A: circle support along -best_axis.
+     *
+     * The engine NORMALIZES the axis here: `shape_A->get_supports(
+     * transform_A->basis_xform_inv(-best_axis).normalized(), ...)` and the same
+     * for B with `best_axis` (collision_solver_2d_sat.cpp:327 and :341; the body
+     * transform basis is identity here, so basis_xform_inv is the axis itself).
+     * `best_axis` is `bt_v2normalized(ca - cb)` for the TEST_POINT axis and is
+     * NOT exactly unit in float32 -- measured |best_axis| = 0.99999994 on the
+     * seed-1 tick-1091 enemy/enemy pair -- so using it raw shifts the support
+     * point by 1 ULP.  For a near-tangential circle/circle contact the two
+     * contact points are a catastrophic cancellation (two ~20 px points whose
+     * difference is ~0.005 px), so that 1 ULP becomes a 3.56e-4 rad error in the
+     * contact normal and a 0.1% error in the impulse: measured 2.13e-4 px
+     * (7 ULP) of position error at tick 1091, and with this normalization the
+     * same tick is bit-exact against retail (497.766266).  Flat-wall pairs and
+     * any pair whose axis is already an exact unit vector are unchanged. */
+    BtVec2 ax_a = bt_v2normalized(bt_v2mul(s.best_axis, -1.0f));
+    BtVec2 ax_b = bt_v2normalized(s.best_axis);
+    sa = bt_v2mul(ax_a, ra);
     sa = bt_v2add(ca, sa);
+    /* The MARGIN is applied along the RAW axis, not the normalized one: the
+     * engine normalizes only for get_supports (collision_solver_2d_sat.cpp:326
+     * and :343) and then does `supports_A[i] += -best_axis * margin_A` (:334)
+     * and `supports_B[i] += best_axis * margin_B` (:351).  Using the normalized
+     * axis here flips the A-side sign (normalize(-axis) * (-margin) =
+     * +axis * margin), a 2*margin = 0.16 px displacement on every contact that
+     * uses a margin -- which is the player's circle sample in the motion query,
+     * and it pinned the player's x against the wall for hundreds of frames
+     * (first divergence 1173/854/682 -> 844/439/426 before this fix). */
     if (with_margin) sa = bt_v2add(sa, bt_v2mul(s.best_axis, -margin_a));
 
     if (circle_circle) {
-        sb = bt_v2mul(s.best_axis, rb);
+        sb = bt_v2mul(ax_b, rb);
         sb = bt_v2add(cb, sb);
         if (with_margin) sb = bt_v2add(sb, bt_v2mul(s.best_axis, margin_b));
         if (swap) { out[0].a = sb; out[0].b = sa; } else { out[0].a = sa; out[0].b = sb; }
@@ -848,8 +881,8 @@ BT_HD static inline int bt_phys_narrowphase(
         return 1;
     }
 
-    /* supports_B: rectangle */
-    n = bt_phys_rect_supports(s.best_axis, hxb, hyb, sup);
+    /* supports_B: rectangle (the engine passes the same normalized axis) */
+    n = bt_phys_rect_supports(ax_b, hxb, hyb, sup);
     {
         int i;
         for (i = 0; i < n; i++) {
@@ -1016,9 +1049,33 @@ BT_HD static inline float bt_phys_combine_friction(const BT_AS_WORLD BtPhysicsBo
 
 /* BodyPair2DSW::setup, body_pair_2d_sw.cpp:189-410.  Returns the engine's
  * `do_process` (1 when at least one contact is active this step). */
-BT_HD static inline int bt_phys_pair_setup(BT_AS_WORLD BtPhysWorld *w, BT_AS_PAIRS BtPhysPair *p) {
+/* A/B roles are NOT (lower body index first): the engine fixes them when the
+ * broadphase creates the BodyPair2DSW and every later frame reuses that pair,
+ * so they are part of the contact state.  Measured on the pinned engine
+ * (3.7-dev, instrumented BodyPair2DSW::setup): a wall contact reports
+ * `A_mode=0 A_type=4 B_mode=3 B_type=3`, i.e. the STATIC rectangle is A and the
+ * CHARACTER circle is B.  In A-local arithmetic the roles are not symmetric --
+ * `offset_B`, `ga = local_A`, `gb = local_B + offset_B` and the impulse order
+ * round differently -- so a wall character converges to 2023.14880371 in the
+ * engine but 2023.14892578 with the reversed roles (measured, 8 frames from the
+ * same state; see tests/test_brotato_physics_wall.cpp). */
+BT_HD static inline void bt_phys_pair_roles(BT_AS_WORLD BtPhysWorld *w, BT_AS_PAIRS const BtPhysPair *p,
+                                            BT_AS_WORLD BtPhysicsBody **out_a,
+                                            BT_AS_WORLD BtPhysicsBody **out_b) {
     BT_AS_WORLD BtPhysicsBody *A = &w->bodies[p->a];
     BT_AS_WORLD BtPhysicsBody *B = &w->bodies[p->b];
+    if (B->mode == BT_PHYS_MODE_STATIC && A->mode != BT_PHYS_MODE_STATIC) {
+        BT_AS_WORLD BtPhysicsBody *tmp = A;
+        A = B;
+        B = tmp;
+    }
+    *out_a = A;
+    *out_b = B;
+}
+
+BT_HD static inline int bt_phys_pair_setup(BT_AS_WORLD BtPhysWorld *w, BT_AS_PAIRS BtPhysPair *p) {
+    BT_AS_WORLD BtPhysicsBody *A;
+    BT_AS_WORLD BtPhysicsBody *B;
     BtVec2 ca, cb;
     BtVec2 offset_b;
     BtVec2 sep;
@@ -1029,6 +1086,8 @@ BT_HD static inline int bt_phys_pair_setup(BT_AS_WORLD BtPhysWorld *w, BT_AS_PAI
     float inv_dt = 1.0f / w->step;
     float max_penetration = w->contact_max_allowed_penetration;
     float bias = w->contact_bias;
+
+    bt_phys_pair_roles(w, p, &A, &B);
 
     if (!bt_phys_pair_solves(A, B)) {
         p->collided = 0;
@@ -1123,12 +1182,15 @@ BT_HD static inline int bt_phys_pair_setup(BT_AS_WORLD BtPhysWorld *w, BT_AS_PAI
 
 /* BodyPair2DSW::solve, body_pair_2d_sw.cpp:411-475, one Gauss-Seidel pass. */
 BT_HD static inline void bt_phys_pair_solve(BT_AS_WORLD BtPhysWorld *w, BT_AS_PAIRS BtPhysPair *p) {
-    BT_AS_WORLD BtPhysicsBody *A = &w->bodies[p->a];
-    BT_AS_WORLD BtPhysicsBody *B = &w->bodies[p->b];
+    BT_AS_WORLD BtPhysicsBody *A;
+    BT_AS_WORLD BtPhysicsBody *B;
     int i;
-    float friction = bt_phys_combine_friction(A, B);
+    float friction;
 
     if (!p->collided) return;
+
+    bt_phys_pair_roles(w, p, &A, &B);
+    friction = bt_phys_combine_friction(A, B);
 
     for (i = 0; i < p->contact_count; i++) {
         BT_AS_PAIRS BtPhysContact *c = &p->contacts[i];
@@ -1288,6 +1350,7 @@ BT_HD static inline int bt_phys_pool_claim(BT_AS_WORLD BtPhysWorld *w, int i, in
     BT_AS_PAIRS BtPhysPair *p;
     if (slot == (int)BT_PHYS_PAIR_FREE) {
         slot = bt_phys_pool_alloc(w);
+        if (slot >= 0) w->pairs[slot].born = ++w->born_counter;
         if (slot < 0) { w->pair_overflow = 1; return 0; } /* loud */
         w->pair_map[pi] = (unsigned short)slot;
         p = &w->pairs[slot];
@@ -1434,6 +1497,16 @@ BT_HD static inline void bt_phys_setup_pairs(BT_AS_WORLD BtPhysWorld *w) {
  * live set only. */
 BT_HD static inline void bt_phys_solve_pairs(BT_AS_WORLD BtPhysWorld *w) {
     int it, k;
+    /* The engine walks a PREPENDED pair list, so the newest live pair is solved
+     * first.  active_pairs arrives in ascending pair-index order; re-order it by
+     * DESCENDING creation stamp once per solve call (tiny n, insertion sort). */
+    for (k = 1; k < w->active_pair_count; k++) {
+        int j = k; unsigned short sv = w->active_pairs[k]; unsigned int sb = w->pairs[sv].born;
+        while (j > 0 && w->pairs[w->active_pairs[j-1]].born < sb) {
+            w->active_pairs[j] = w->active_pairs[j-1]; j--;
+        }
+        w->active_pairs[j] = sv;
+    }
     for (it = 0; it < w->iterations; it++) {
         for (k = 0; k < w->active_pair_count; k++) {
             BT_AS_PAIRS BtPhysPair *p = &w->pairs[w->active_pairs[k]];
@@ -1764,6 +1837,43 @@ BT_HD static inline int bt_phys_test_body_motion(const BT_AS_WORLD BtPhysWorld *
     }
     if (r) r->collided = collided;
     return collided;
+}
+
+/* RigidBody2D::_test_motion, physics_body_2d.cpp:359-375 (3.7-dev1) -- the
+ * SCRIPT-LEVEL `test_motion` unit.gd:148 drives the player with, and the ONLY
+ * collision verdict unit.gd:151 acts on:
+ *
+ *     bool colliding = Physics2DServer::body_test_motion(...);
+ *     if (colliding) {
+ *         // Don't report collision when the whole motion is done.
+ *         return (r->collision_safe_fraction < 1.0);
+ *     } else {
+ *         return false;
+ *     }
+ *
+ * It is deliberately NOT the server's own `collided` (the return value of
+ * bt_phys_test_body_motion).  The two differ on exactly one reachable frame
+ * shape: the STEP-1 free-body recovery leaves the body resting inside the 0.08
+ * test-motion margin of a wall (so STEP 3 reports that resting contact and the
+ * server returns collided == true, with the recovery baked into
+ * `result.motion`), while the STEP-2 cast sweeps the WHOLE p_motion without
+ * touching anything, leaving `safe` at exactly 1.0.  The script then reads
+ * "not colliding" and skips the slide call -- but the recovery is NOT dropped,
+ * because the server's not-collided branch keeps
+ * `p_motion + (body_transform - p_from)` too, and with safe == 1.0 the
+ * collided branch's `safe * p_motion + (body_transform - p_from)` is the same
+ * vector.  Reusing the raw `collided` flag for the slide decision instead runs
+ * the slide call on those frames and adds the tangential motion twice.
+ *
+ * `server_collided` is bt_phys_test_body_motion's return value; the
+ * safe-fraction field is written only on the collided branch of STEP 3, so the
+ * engine's `if (colliding)` gate is what keeps a stale value from being read
+ * (physics_body_2d.cpp:367-374 returns before touching the field) and the same
+ * short-circuit is what makes the guard necessary here. */
+BT_HD static inline int bt_phys_test_motion_colliding(const BT_THREAD BtPhysMotionResult *r,
+                                                      int server_collided) {
+    if (!server_collided) return 0;
+    return r->collision_safe_fraction < 1.0f;
 }
 
 

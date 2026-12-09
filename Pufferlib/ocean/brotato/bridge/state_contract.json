@@ -151,7 +151,8 @@
   "the CPU core's step and the game's physics are separate implementations; this bridge reports the game's own numbers and claims no parity",
   "live level-up offer features are derived from the offer's dominant effect (stat name -> core stat index, value) because BT_UPGRADES is indexed by table row; the run reads (stat/12, clamp(value*0.1)), which is what bt_core_observe computes from that row. An offer that cannot be read keeps the core's empty-slot encoding and is reported in meta.obs.unmapped_ids",
   "a weapon offer in the shop carries its own typed record obs[127..138]; the unchanged item-only block obs[11..26] keeps shop[i] = 0 for it, so that block reports the core's empty-item encoding rather than a fabricated item",
-  "weapon effective damage/range/crit/cooldown are read from the live weapon (per-run item/character scaling); tier and kind come from the canonical table, so a weapon whose id cannot be mapped keeps the empty-slot encoding and is reported in meta.obs.unmapped_ids"
+  "weapon effective damage/range/crit/cooldown are read from the live weapon (per-run item/character scaling); tier and kind come from the canonical table, so a weapon whose id cannot be mapped keeps the empty-slot encoding and is reported in meta.obs.unmapped_ids",
+  "engine build layout: identical pack bytes reproduce byte-identical engine runs, but a REBUILT pack (even from unchanged sources) can reorder the physics solver's pair list and flip layout-dependent values (measured: the 608/610 class). A trace therefore compares bit-exactly only against a reference captured from the same engine build, and any rebuild invalidates earlier traces; core/CPU-vs-engine verdicts must name the build they were taken against."
  ],
  "validation": {
   "full": "python3 ocean/brotato/bridge/parse_trace.py <trace> --check [--json out.json]",

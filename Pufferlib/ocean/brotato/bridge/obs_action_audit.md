@@ -483,6 +483,23 @@ mask from obs[phase_field_index], with the selector replacing `2_level_up` by
 sim's bt_action_mask makes 29/30 the ONLY legal ids while a box is open, so the
 crate clause must REPLACE 0..4, not add to them.
 
+FIXED (crate clause legality): `rl_obs.gd _crate_offer_open` used to test only
+`_item_data != null and _consumable_data != null`, but `show_item()` leaves that
+pair set after the box closes and the four upgrade choices are re-shown over the
+now hidden `_items_container`. obs[169] therefore stayed nonzero with no box
+open, the artifact's selector replaced `2_level_up` by `2_crate`, ids 0..4 went
+masked and only 29/30 stayed legal - and the action handler refused every one of
+them with `crate_offer_not_open` (`rl_progress.gd _crate_action`). Observed on
+seed 2: 26116 consecutive ticks in that loop until the wall-clock watchdog.
+The predicate is now the action handler's own ownership test
+(`_crate_container_offers`: `_items_container` present AND visible AND both data
+fields set), and `_live_crate_offer` gates the crate fields on it so a closed box
+leaves 169..172 at the empty encoding and emits the level-up reroll price
+instead. With obs[169] == 0 the level-up clause and its `obs[199..202]` presence
+conditionals put 0..4 back in play, and if no action is legal at all the existing
+policy-mode fail-closed path (`_fail_policy` -> `policy_inference_failed`) ends
+the episode immediately rather than looping.
+
 STILL OPEN (other owners): endless waves (EndlessMode), the 165..173 state and
 the new action mechanics (AuditShop), the GPU action mask (CudaParity - pufferl
 gives GPU envs no host-side mask output; the CPU path is wired), the two stale

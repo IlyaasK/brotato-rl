@@ -90,17 +90,28 @@ static void fresh(BtState* s, bt_u64 seed) {
 }
 static void place_enemy(BtState* s, int slot, int kind, float x, float y, float hp) {
     bt_spawn_kind_at(s, slot, kind, x, y, 0);
-    /* These fixtures drive bt_ranged_step directly, so bt_core_step's per-frame
+    /* These fixtures drive ranged_frame directly, so bt_core_step's per-frame
      * Node-transform refresh (s->ehx/s->ehy = the PRE-step position,
      * brotato_state.h:749-765) never runs.  State it: the target selection and
      * the shot band read the target's Node transform (`target.global_position`,
      * utils.gd:270 / weapon.gd:248), which here is the spawn position. */
     s->ehx[slot] = s->ex[slot]; s->ehy[slot] = s->ey[slot];
+    /* Direct module calls start with Range entry already delivered. */
+    s->e_hold_tick[slot] = s->ticks - 1;
     s->ehp[slot] = hp; s->emax[slot] = hp;
     s->edmg[slot] = 1.0f; s->espd[slot] = 0.0f; s->eatk[slot] = 99.0f;
     s->edecay[slot] = 0.0f;
 }
 /* First canonical effect row carrying `key` (or -1). */
+
+/* weapon.gd:192-195 defers every shot: bt_ranged_step only DECIDES and the
+ * frame-wide flush fires it.  These fixtures drive the module directly, so they
+ * drain that flush to observe a shot, exactly as the real frame does. */
+static void ranged_frame(BtState* s, int moving, int facing) {
+    bt_ranged_step(s, moving, facing);
+    bt_ranged_flush(s);
+}
+
 static int find_row(unsigned short key) {
     for (int r = 0; r < BT_NITEM_EFF_ROWS; r++)
         if (BT_ITEM_EFF_ROWS[r].key == key || BT_ITEM_EFF_ROWS[r].custom_key == key) return r;
@@ -661,7 +672,7 @@ int main(void) {
                 bt_ranged_origin(s, (int)s->wpn_count, slot0, &BT_WEAPON_GEOM[BT_WEAPONS[w].geom], &ox, &oy);
                 place_enemy(s, 0, kind_anemone, ox + 120.0f, oy, 1000.0f);
             }
-            for (int t = 0; t < 400; t++) bt_ranged_step(s, 0, 1);
+            for (int t = 0; t < 400; t++) ranged_frame(s, 0, 1);
             unsigned int shots0 = s->wproj.n_spawned;
             check(shots0 > 0, "the weapon fires without the item");
             /* --- with the item acquired --- */
@@ -680,7 +691,7 @@ int main(void) {
                 bt_ranged_origin(s2, (int)s2->wpn_count, slot, &BT_WEAPON_GEOM[BT_WEAPONS[w].geom], &ox, &oy);
                 place_enemy(s2, 0, kind_anemone, ox + 120.0f, oy, 1000.0f);
             }
-            for (int t = 0; t < 400; t++) bt_ranged_step(s2, 0, 1);
+            for (int t = 0; t < 400; t++) ranged_frame(s2, 0, 1);
             unsigned int shots1 = s2->wproj.n_spawned;
             check(shots1 > 0 && shots1 < shots0,
                   "the raised period slows the firing cadence (fewer shots over 400 ticks)");

@@ -294,6 +294,12 @@ BT_HD static int bt_ranged_pick_target(BT_DEVICE BtState* s, float ox, float oy,
     float min2 = min_range * min_range;
     for (int j = bt_enemy_next(s, 0, 1); j < (int)s->e_used; j = bt_enemy_next(s, j + 1, 1)) {
         if (!s->ealive[j]) continue;
+        /* Range.body_entered is delivered by Physics2DServer::flush_queries
+         * before the Node callback walk (main.cpp:2392-2394). A deferred birth
+         * is visible in this frame's scene snapshot, but its newly created
+         * body enters the Range list at the NEXT query flush. It cannot be
+         * selected by weapon.gd:248 on its birth frame. */
+        if (s->e_hold_tick[j] == s->ticks) continue;
         /* weapon.gd:248 `Utils.get_nearest_no_max(_targets_in_range,
          * global_position, min_range)` measures `target.global_position`, i.e.
          * the target's NODE transform.  A MODE_CHARACTER enemy's Node transform
@@ -633,9 +639,54 @@ BT_HD static void bt_ranged_step(BT_DEVICE BtState* s, int moving, int facing) {
             ((int)tdist <= (int)((float)st.max_range + BT_RANGED_RANGE_PROBE));
         if (!shooting && s->wpn_cd[slot] <= 0.0f &&
             (!moving || can_move_attack) && in_band) {
-            bt_ranged_shoot(s, slot, count, wid, &st, rot);
+            /* weapon.gd:192-194: `call_deferred("deferred_shoot")`.  The
+             * DECISION (and its state reads: cooldown, band, target) is taken
+             * here, in the _physics_process pass; the shot's RNG draws and its
+             * cooldown assignment happen in this step's flush, after the
+             * deferred hurt handlers.  Deferring is not cosmetic: it is what
+             * orders the player-hurt draws before the shot draws, and a
+             * same-frame reorder re-aligns every later draw of the episode. */
+            s->wrng_pend[slot] = 1;
+            s->wrng_pend_rot[slot] = rot;
         }
     }
+}
+
+/* One slot's deferred shot, if that slot DECIDED to fire this step
+ * (bt_ranged_step set wrng_pend).  The frame's single flush walks the slots in
+ * order and calls this per slot (bt_core_step), so a melee copy that also
+ * decided in this frame draws in its OWN slot position -- exactly the source's
+ * node-order FIFO, whose Weapon nodes are direct children of the container in
+ * acquisition order (player.gd:376-390) and therefore follow the dense slot
+ * order. */
+BT_HD static void bt_ranged_flush_slot(BT_DEVICE BtState* s, int slot) {
+    unsigned short wid;
+    BtPlayerWeaponStats st;
+    if (slot < 0 || slot >= BT_SLOTS) return;
+    if (!s->wrng_pend[slot]) return;
+    s->wrng_pend[slot] = 0;
+    wid = s->wpn_id[slot];
+    if (wid == BT_WEAPON_NONE || wid >= BT_NWEAPONS) return;
+    if (BT_WEAPONS[wid].kind != BT_WEAPON_KIND_RANGED) return;
+    if (!bt_weapon_stats(s, slot, &st)) return;
+    if (st.kind != BT_WEAPON_KIND_RANGED) return;
+    bt_ranged_shoot(s, slot, (int)s->wpn_count, wid, &st, s->wrng_pend_rot[slot]);
+}
+
+/* The frame's MessageQueue::flush, player-shot half.  Everything the step's
+ * _physics_process pass DECIDED but deferred (weapon.gd:192-194
+ * call_deferred("deferred_shoot")) executes here, after the deferred hurt
+ * handlers -- the same FIFO (scene_tree.cpp:603-611) that runs unit.gd:610-611's
+ * hurt_area_entered_deferred first, because flush_queries queues it before
+ * iteration ever runs a _physics_process.  The stats and the weapon origin are
+ * read HERE, at flush time, as the source's shoot() does.  Whole-array form for
+ * fixtures that drive the module directly; bt_core_step runs the slot-ordered
+ * pass (this + melee) itself so mixed loadouts interleave correctly. */
+BT_HD static void bt_ranged_flush(BT_DEVICE BtState* s) {
+    int count = (int)s->wpn_count;
+    if (count <= 0) return;
+    if (count > BT_SLOTS) count = BT_SLOTS;
+    for (int slot = 0; slot < count; slot++) bt_ranged_flush_slot(s, slot);
 }
 
 /* ---------------------------------------------------------------------------
@@ -649,6 +700,8 @@ BT_HD static void bt_ranged_clear_slot(BT_DEVICE BtState* s, int slot) {
     s->wrng_spread[slot] = 0.0f;
     s->wrng_rot[slot] = 0.0f;
     s->wrng_shots[slot] = 0;
+    s->wrng_pend[slot] = 0;
+    s->wrng_pend_rot[slot] = 0.0f;
     s->wrng_attack_id[slot] = 1;   /* ShootingBehavior.__next_attack_id starts at 1 */
 }
 

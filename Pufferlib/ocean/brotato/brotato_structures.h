@@ -43,6 +43,8 @@
 /* garden_stats.tres `shooting_sounds` has exactly 3 entries. */
 #define BT_GARDEN_SOUNDS 3
 
+/* BT_GARDEN_SHOOT_DELAY / BT_GARDEN_ANIM_TAIL live in brotato_state.h. */
+
 /* main.gd:1446-1464: spawn one tier-0 (fruit) consumable at (x, y) with the
  * garden's own drop draws.  Only the pool slot is created here; the shared
  * consumable pickup path (bt_loot_consumable_take) handles the rest. */
@@ -95,11 +97,23 @@ BT_HD static void bt_structure_spawning_tick_cand(BT_DEVICE BtState* s,
         int ready = ready_words ? (int)((ready_words[p >> 5] >> (p & 31u)) & 1u)
                                 : !(s->pet_timer[p] > 0.0f);
         if (!ready) continue;
-        /* garden.gd:5-7 shoot(): the sound pick, then emit_signal. */
-        (void)bt_rng_bounded(&s->rng, BT_GARDEN_SOUNDS);
-        bt_garden_emit_fruit(s, s->pet_x[p], s->pet_y[p]);
-        /* turret.gd:121-128 _get_next_cooldown:
-         *   rand_range(max(1, mc * 0.7), mc * 1.3),
+        /* Turret.should_shoot() (garden.gd:10-11: `_cooldown <= 0 and not
+         * _is_shooting`) gates the ANIMATION, not the shot: the fruit's draws
+         * belong to the animation's method frame and the cooldown roll to its
+         * end, so the two waits are modelled as phases.  pet_lm_timer[] is free
+         * here: the landmine tick only visits BT_ITEMEFF_BOT_O_MINE rows, and a
+         * garden's own lm stats are absent (0), so 0 means "needs to shoot" and
+         * 1 means "animation tail, then roll the cooldown". */
+        if (s->pet_lm_timer[p] == 0.0f) {
+            /* garden.gd:5-7 shoot(): the sound pick, then emit_signal. */
+            (void)bt_rng_bounded(&s->rng, BT_GARDEN_SOUNDS);
+            bt_garden_emit_fruit(s, s->pet_x[p], s->pet_y[p]);
+            s->pet_lm_timer[p] = 1.0f;
+            s->pet_timer[p] = BT_GARDEN_ANIM_TAIL;
+            continue;
+        }
+        /* turret.gd:155-157 animation_finished -> turret.gd:121-128
+         * _get_next_cooldown: rand_range(max(1, mc * 0.7), mc * 1.3),
          * mc = apply_structure_attack_speed_effects(stats.cooldown). */
         int base = (E->stats != BT_ITEM_EFF_NONE && E->stats < BT_NITEM_WSTATS)
                        ? (int)BT_ITEM_WSTATS[E->stats].cooldown
@@ -108,6 +122,7 @@ BT_HD static void bt_structure_spawning_tick_cand(BT_DEVICE BtState* s,
         float lo = mc * 0.7f;
         if (lo < 1.0f) lo = 1.0f;
         float hi = mc * 1.3f;
+        s->pet_lm_timer[p] = 0.0f;
         s->pet_timer[p] = bt_rand_range(s, lo, hi) / 60.0f;
     }
 }

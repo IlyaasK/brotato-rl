@@ -141,7 +141,10 @@ int main(void) {
             bt_player_contact_phase(&A, &ra);
             bt_player_contact_apply(&B, &rb);
             int h = -1;
-            for (int k = 0; k < BT_MAX; k++) if (bt_player_contact_probe(&B, k)) { h = k; break; }
+            for (int k = 0; k < BT_MAX; k++) {
+                B.e_contact[k] = 0;
+                if (bt_player_contact_probe(&B, k)) { B.e_contact[k] = 1; if (h < 0) h = k; }
+            }
             B.epend = (h < 0) ? (short)-1 : (short)h;
             checks++;
             if (ra != rb || std::memcmp(&A, &B, sizeof(BtState)) != 0) {

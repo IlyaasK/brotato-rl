@@ -18,6 +18,20 @@
  * replay's first divergence moves from tick 199 to tick 223 and the positions
  * agree through tick 798.
  *
+ * The second half pins the SCRIPT-LEVEL `test_motion` verdict that picks the
+ * slide branch.  unit.gd:148 takes `is_colliding` from RigidBody2D::_test_motion
+ * (physics_body_2d.cpp:359-375), which is NOT the server's `collided` flag:
+ *     if (colliding) { return (r->collision_safe_fraction < 1.0); }
+ *     else return false;
+ * ("Don't report collision when the whole motion is done.")  At the same wall
+ * pin, a TANGENT move (action 3, pure +x) still produces the resting contact
+ * (server collided = true, STEP-1 recovery in result.motion,
+ * collision_safe_fraction = 1.0), so the slide call must be SKIPPED and x
+ * advances exactly once -- the game's tick 163 is x 1024 -> 1031.5 with
+ * y 36.066345 -> 36.074749.  Gating the slide on the server flag instead ran
+ * the second call and advanced x 15 px/frame (game x 1031.5 vs sim x 1039 at
+ * tick 163), which is the divergence this file now guards.
+ *
  * Build and run:
  *     c++ -O2 -o build/test_brotato_wall_recovery tests/test_brotato_wall_recovery.cpp -lm
  *     ./build/test_brotato_wall_recovery
@@ -52,12 +66,14 @@ static float player_wall_gap(void) {
 }
 
 int main(void) {
-    int up = -1, diag = -1, a;
+    int up = -1, diag = -1, right = -1, a;
     for (a = 0; a < BT_ACTIONS; a++) {
         if (BT_MOVE_X[a] == 0.0f && BT_MOVE_Y[a] < 0.0f && up < 0) up = a;
         if (BT_MOVE_X[a] > 0.0f && BT_MOVE_Y[a] > 0.0f && diag < 0) diag = a;
+        if (BT_MOVE_X[a] > 0.0f && BT_MOVE_Y[a] == 0.0f && right < 0) right = a;
     }
-    check(up >= 0 && diag >= 0, "the action table has a pure-up and a down-right action");
+    check(up >= 0 && diag >= 0 && right >= 0,
+          "the action table has a pure-up, a down-right and a pure-right action");
 
     /* Player speed is BT_PLAYER_SPEED * (1 + p_speed_pct/100) (player.gd:352,
      * unit.gd:615); with no items bought p_speed_pct is 0. */
@@ -114,6 +130,56 @@ int main(void) {
     float y1 = A.py;
     bt_core_step(&A, diag, obs, &rew, &term);
     check(nearf(A.py - y1, raw_y, 1e-3f), "the frame after the leave is the plain motion again");
+
+    /* ------------------------------------------------------------------
+     * Tangent slide at the wall pin: the script-level `test_motion` verdict.
+     *
+     * The pin above is the fixed point of the TWO-call loop (the up-push
+     * collides, so the slide call adds the second recovery and the pair
+     * cancels).  A tangent move (pure +x) still reports the resting contact
+     * from STEP 3 -- server collided = true, so the STEP-1 recovery is in
+     * result.motion -- but the STEP-2 cast sweeps the whole p_motion without
+     * touching anything, so collision_safe_fraction is exactly 1.0.
+     * unit.gd:148's `is_colliding` is RigidBody2D::_test_motion
+     * (physics_body_2d.cpp:371-372): `colliding && safe_fraction < 1.0`, i.e.
+     * FALSE here, so the slide call is SKIPPED.  Measured on the pinned engine
+     * (Godot 3.7-dev1) at this exact pin: collided=true,
+     * collision_safe_fraction=1.0, motion=(7.5, 0.008404), ONE call -- and the
+     * game trace tick 163 is x 1024 -> 1031.5, y 36.066345 -> 36.074749.
+     * ------------------------------------------------------------------ */
+    const float raw_rx = BT_PLAYER_SPEED * BT_DT * BT_MOVE_X[right];
+
+    bt_core_init(&A, 8u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+    A.n_live_groups = 0;
+    for (t = 0; t < 200; t++) bt_core_step(&A, up, obs, &rew, &term);
+    check(A.py < BT_ARENA_H * 0.05f, "the player is back at the top wall for the tangent case");
+
+    float pin_x = A.px, pin_y = A.py, pin_gap = player_wall_gap();
+    bt_core_step(&A, right, obs, &rew, &term);
+    float tx = A.px - pin_x, ty = A.py - pin_y;
+    printf("tangent frame: dx=%.7f dy=%.7f (raw x %.7f, pin gap %.7f)\n", tx, ty, raw_rx, pin_gap);
+    check(nearf(tx, raw_rx, 1e-3f),
+          "a tangent slide advances x exactly once (the script verdict skips the slide call)");
+    check(ty > 0.0f, "a tangent slide still carries the STEP-1 wall recovery into result.motion");
+    check(ty < raw_rx, "the tangent frame's y is only the recovery, not a second un-slid motion");
+
+    /* The following frames are tangent slides too: 7.5 px of x each, with the
+     * y creeping onto the recovery asymptote (margin - min_contact_depth) and
+     * then stopping.  Doubling the x motion on any of them fails here. */
+    float prev_x = A.px, shift_y = ty;
+    prev_y = A.py;
+    for (t = 0; t < 24; t++) {
+        bt_core_step(&A, right, obs, &rew, &term);
+        check(nearf(A.px - prev_x, raw_rx, 1e-3f), "every later tangent frame advances x exactly once");
+        shift_y += A.py - prev_y;
+        prev_x = A.px; prev_y = A.py;
+    }
+    float settle_gap = player_wall_gap();
+    printf("tangent settle: gap %.7f (pin %.7f, shift %.7f)\n", settle_gap, pin_gap, shift_y);
+    check(settle_gap > 0.075f && settle_gap < 0.077f,
+          "the tangent slide settles on the recovery asymptote (no more STEP-1 recovery)");
+    check(shift_y > 0.0f && shift_y < 0.012f,
+          "the whole tangent shift is the pin's recovery (~0.0096 px), not a doubled one");
 
     if (g_failures) { printf("test_brotato_wall_recovery: FAILED (%d/%d)\n", g_failures, g_checks); return 1; }
     printf("test_brotato_wall_recovery: OK (%d checks)\n", g_checks);

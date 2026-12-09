@@ -111,7 +111,8 @@ func _run():
 	emit({"metadata": {"engine": Engine.get_version_info(), "dt": 1.0 / 60.0,
 		"gravity": 0, "friction": 0, "bounce": 0, "frames_per_case": frame_count}})
 	for name in ["free", "overlap", "unequal_mass", "head_on", "coincident", "wall",
-		"kinematic_wall", "filtered_player_enemy", "fast_discrete", "area_overlap"]:
+		"kinematic_wall", "filtered_player_enemy", "fast_discrete", "area_overlap",
+		"pinned_player_enemy", "wall_stack"]:
 		fixture_root = Node2D.new()
 		get_root().add_child(fixture_root)
 		var bodies = []
@@ -129,6 +130,16 @@ func _run():
 		elif name == "head_on":
 			bodies.append(body(Vector2(300, 300), Vector2(120, 0), 20))
 			bodies.append(body(Vector2(380, 300), Vector2(-120, 0), 20))
+		elif name == "wall_stack":
+			# Class-2 chain: WALL -> enemy B -> enemy A.  Two radius-22 character bodies,
+			# 44 px apart (touching), both commanded left into the fixture wall whose inner
+			# edge sits at x = 0, i.e. a permanent marginal contact between the two.
+			# Body index order must mirror the comparator's native side (which creates the
+			# wall at index `count`, i.e. AFTER the bodies): the solver is order-sensitive
+			# exactly as the engine is, so wall-first here would compare two different runs.
+			bodies.append(body(Vector2(22, 300), Vector2(-120, 0), 22))
+			bodies.append(body(Vector2(66, 300), Vector2(-120, 0), 22))
+			wall()
 		elif name == "wall" or name == "kinematic_wall":
 			wall()
 			bodies.append(body(Vector2(30, 300), Vector2(-120, 60), 24, 1.0,
@@ -137,6 +148,20 @@ func _run():
 		elif name == "filtered_player_enemy":
 			bodies.append(body(Vector2(300, 300), Vector2(120, 0), 24, 1.0, true, 2, 130))
 			bodies.append(body(Vector2(340, 300), Vector2(-120, 0), 22))
+		elif name == "pinned_player_enemy":
+			# Class-2 scenario from the retail Demon replay, tick 607 -> 608: the
+			# real bodies carry shape offsets (player circle at (0,-12), enemy at
+			# (0,-3)), but only the CIRCLE CENTRES drive the contact, so the case
+			# is expressed with zero-offset shapes at the measured centres:
+			#   player root (2023.924,1471.783) -> centre (2023.924,1459.783), r 24
+			#   enemy  root (1982.630,1458.588) -> centre (1982.630,1455.588), r 22
+			# i.e. 41.506 px apart against 46 px of radii (4.49 px penetration),
+			# with the enemy's per-frame command (197.070, 66.538) px/s driving it
+			# into the player.  Engine and core agree up to tick 607 and then split
+			# sub-pixel; this case says whether the pair solve or the input command
+			# is responsible.
+			bodies.append(body(Vector2(2023.924, 1459.783), Vector2.ZERO, 24, 1.0, true, 2, 130))
+			bodies.append(body(Vector2(1982.630, 1455.588), Vector2(197.0703, 66.5381), 22))
 		elif name == "fast_discrete":
 			bodies.append(body(Vector2(300, 300), Vector2(36000, 0), 20))
 			bodies.append(body(Vector2(600, 300), Vector2.ZERO, 20))

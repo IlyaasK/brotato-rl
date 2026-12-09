@@ -55,6 +55,7 @@
 typedef float obs_t;
 #include "pufferenv.h"
 #include "brotato_core.h"
+#include "brotato_sprites.h"
 
 #define BT_WINDOW 960
 #define BT_HEIGHT 640
@@ -111,10 +112,15 @@ static signed char bt_icon_state[BT_NITEMS];
 static Texture2D* bt_item_icon(unsigned short item) {
     if (item >= BT_NITEMS) return NULL;
     if (bt_icon_state[item] == 0) {
-        const char* home = getenv("HOME");
+        /* Prefer the staged resource tree (which the browser build preloads),
+         * then the historical ~/brotato_textures/png extraction. */
         char path[512];
-        snprintf(path, sizeof(path), "%s/brotato_textures/png/%s_icon.png",
-                 home ? home : ".", BT_ITEMS[item].name);
+        snprintf(path, sizeof(path), "resources/brotato/icons/%s_icon.png", BT_ITEMS[item].name);
+        if (!FileExists(path)) {
+            const char* home = getenv("HOME");
+            snprintf(path, sizeof(path), "%s/brotato_textures/png/%s_icon.png",
+                     home ? home : ".", BT_ITEMS[item].name);
+        }
         Texture2D t = LoadTexture(path);
         bt_icon_state[item] = t.id > 0 ? 1 : -1;
         bt_icon_cache[item] = t;
@@ -122,17 +128,26 @@ static Texture2D* bt_item_icon(unsigned short item) {
     return bt_icon_state[item] == 1 ? &bt_icon_cache[item] : NULL;
 }
 
-static Texture2D bt_bull_tex;
-static int bt_bull_state = 0;
-static Texture2D* bt_bull_icon(void) {
-    if (bt_bull_state == 0) {
-        const char* home = getenv("HOME");
+/* Player art: the run's OWN character icon (BT_CHARACTERS[].name is the same
+ * token the items/characters art uses), not a fixed bull. `bull` stays the
+ * bounds/default fallback. */
+static Texture2D bt_char_tex[BT_NCHARACTERS];
+static signed char bt_char_state[BT_NCHARACTERS];
+static Texture2D* bt_character_icon(unsigned short character) {
+    if (character >= (unsigned short)BT_NCHARACTERS)
+        character = (unsigned short)BT_CHARACTER_BULL;
+    if (bt_char_state[character] == 0) {
         char path[512];
-        snprintf(path, sizeof(path), "%s/brotato_textures/png/bull_icon.png", home ? home : ".");
-        bt_bull_tex = LoadTexture(path);
-        bt_bull_state = bt_bull_tex.id > 0 ? 1 : -1;
+        snprintf(path, sizeof(path), "resources/brotato/icons/%s_icon.png", BT_CHARACTERS[character].name);
+        if (!FileExists(path)) {
+            const char* home = getenv("HOME");
+            snprintf(path, sizeof(path), "%s/brotato_textures/png/%s_icon.png",
+                     home ? home : ".", BT_CHARACTERS[character].name);
+        }
+        bt_char_tex[character] = LoadTexture(path);
+        bt_char_state[character] = bt_char_tex[character].id > 0 ? 1 : -1;
     }
-    return bt_bull_state == 1 ? &bt_bull_tex : NULL;
+    return bt_char_state[character] == 1 ? &bt_char_tex[character] : NULL;
 }
 
 /* Equipped-weapon art, same extracted-texture contract as the item icons above.
@@ -147,9 +162,12 @@ static Texture2D* bt_weapon_icon(unsigned short weapon) {
         const char* icon = BT_WEAPONS[weapon].icon;
         const char* slash = strrchr(icon, '/');
         const char* base = slash ? slash + 1 : icon;
-        const char* home = getenv("HOME");
         char path[512];
-        snprintf(path, sizeof(path), "%s/brotato_textures/png/%s", home ? home : ".", base);
+        snprintf(path, sizeof(path), "resources/brotato/icons/%s", base);
+        if (!FileExists(path)) {
+            const char* home = getenv("HOME");
+            snprintf(path, sizeof(path), "%s/brotato_textures/png/%s", home ? home : ".", base);
+        }
         Texture2D t = LoadTexture(path);
         bt_weapon_icon_state[weapon] = t.id > 0 ? 1 : -1;
         bt_weapon_icon_cache[weapon] = t;
@@ -243,9 +261,17 @@ void puf_step(Brotato* env) {
 void puf_render(Brotato* env) {
     BtState* s = &env->state;
     if (!IsWindowReady()) {
-        InitWindow(BT_WINDOW, BT_HEIGHT, "Brotato - Bull (PufferLib)");
+        /* Name the character this env actually runs (bt_core_init already
+         * resolved it from the [env] `character` key), never a fixed profile. */
+        unsigned short cid = s->character < (unsigned short)BT_NCHARACTERS
+                                 ? s->character : (unsigned short)BT_CHARACTER_BULL;
+        char title[96];
+        snprintf(title, sizeof(title), "Brotato - %s (PufferLib)",
+                 BT_CHARACTERS[cid].name);
+        InitWindow(BT_WINDOW, BT_HEIGHT, title);
         SetTargetFPS(60);
         env->client = (Client*)calloc(1, sizeof(Client));
+        bt_spr_init();
     }
     if (IsKeyDown(KEY_ESCAPE)) exit(0);
     brotato_human_controls(env);
@@ -257,16 +283,77 @@ void puf_render(Brotato* env) {
         DrawLine((int)(gx * sc), 0, (int)(gx * sc), BT_HEIGHT, (Color){34, 40, 32, 255});
     for (int gy = 0; gy < (int)BT_ARENA_H; gy += 80)
         DrawLine(0, (int)(gy * sc), BT_WINDOW, (int)(gy * sc), (Color){34, 40, 32, 255});
+    /* Real-game art when it is present (BROTATO_ASSETS / resources/brotato),
+     * primitive fallbacks otherwise -- the same branch structure the CUDA
+     * desktop viewer uses, so both renderers show the same picture. */
+    if (g_spr.on) {
+        for (int i = 0; i < BT_MAX_MAT; i++) {
+            if (!s->matalive[i]) continue;
+            bt_spr_draw(g_spr.material, s->matx[i] * sc, s->maty[i] * sc, sc, 0.0f, 0, WHITE);
+        }
+    }
 
     for (int i = 0; i < BT_MAX; i++) {
-        if (!s->ealive[i]) continue;
-        Color c = s->eelite[i] == 2 ? (Color){220, 65, 80, 255}
-                : s->eelite[i] == 1 ? (Color){240, 120, 60, 255}
-                                   : (Color){140, 110, 120, 255};
-        const BtBodyPhysics* geometry = bt_kgeom(s, i);
-        DrawCircle((int)((s->ex[i] + geometry->body_x) * sc),
-                   (int)((s->ey[i] + geometry->body_y) * sc),
-                   geometry->body_radius * sc, c);
+        int alive = s->ealive[i] ? 1 : 0;
+        int dying = s->edying[i] ? 1 : 0;
+        if (!alive && !dying) continue;
+        int k = (int)s->ekind[i];
+        int cls = s->eneutral[i] ? 0 : bt_kind_class(k);
+        float exs = s->ex[i] * sc, eys = s->ey[i] * sc;
+        int alpha = 255;
+        if (dying && !alive) {
+            float f = (float)s->edying[i] / (float)BT_POOL_DEATH_FRAMES;
+            f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+            alpha = 60 + (int)(195.0f * f);
+        }
+        Texture2D sprite = {0};
+        if (s->eneutral[i]) {
+            if (k >= 0 && k < BT_NNEUTRALS) sprite = g_spr.neutral[k];
+        } else if (k >= 0 && k < BT_NKINDS) {
+            sprite = g_spr.kind[k];
+        }
+        if (g_spr.on && sprite.id != 0) {
+            bt_spr_draw(sprite, exs, eys, sc, 0.0f, s->px < s->ex[i],
+                        (Color){255, 255, 255, (unsigned char)alpha});
+        } else if (alive) {
+            Color c = cls == 2 ? (Color){200, 70, 90, (unsigned char)alpha}
+                    : cls == 1 ? (Color){240, 120, 60, (unsigned char)alpha}
+                               : (Color){140, 110, 120, (unsigned char)alpha};
+            const BtBodyPhysics* geometry = bt_kgeom(s, i);
+            DrawCircle((int)((s->ex[i] + geometry->body_x) * sc),
+                       (int)((s->ey[i] + geometry->body_y) * sc),
+                       geometry->body_radius * sc, c);
+        } else {
+            continue;
+        }
+        if (!alive) continue;
+        if (cls != 0) {
+            int boss = (cls == 2);
+            DrawCircleLines((int)exs, (int)eys, (int)(sc * (boss ? 58.0f : 44.0f)),
+                            boss ? (Color){225, 70, 85, 170} : (Color){240, 145, 70, 170});
+            if (s->emax[i] > 0.0f) {
+                float frac = s->ehp[i] / s->emax[i];
+                frac = frac < 0.0f ? 0.0f : (frac > 1.0f ? 1.0f : frac);
+                float bw = boss ? 58.0f : 40.0f;
+                int by = (int)eys - (boss ? 38 : 30);
+                DrawRectangle((int)(exs - bw * 0.5f), by, (int)bw, 4, (Color){28, 28, 32, 210});
+                DrawRectangle((int)(exs - bw * 0.5f), by, (int)(bw * frac), 4,
+                              boss ? (Color){228, 72, 82, 240} : (Color){242, 155, 72, 240});
+            }
+        }
+        if (s->ebeh[i] == BT_BEH_CHARGE) {
+            if (s->ewind[i] == 1) {
+                DrawCircleLines((int)exs, (int)eys, (int)(sc * 42.0f), (Color){255, 214, 96, 220});
+                float tx = s->echarge_dx[i], ty = s->echarge_dy[i];
+                if (tx == 0.0f && ty == 0.0f) { tx = s->px - s->ex[i]; ty = s->py - s->ey[i]; }
+                float len = sqrtf(tx * tx + ty * ty);
+                if (len > 1.0f)
+                    DrawLine((int)exs, (int)eys, (int)(exs + tx / len * 48.0f * sc),
+                             (int)(eys + ty / len * 48.0f * sc), (Color){255, 214, 96, 190});
+            } else if (s->echarge[i] > 0.0f) {
+                DrawCircleLines((int)exs, (int)eys, (int)(sc * 30.0f), (Color){255, 120, 60, 210});
+            }
+        }
     }
     /* Projectile surfaces. Friendly shots (player/pet/turret) gold, enemy shots
      * red; geometry mirrors bt_projectile_hits (oriented rect for SLASH/PILLAR,
@@ -290,12 +377,42 @@ void puf_render(Brotato* env) {
             float r = s->prrad[i];
             DrawRectanglePro((Rectangle){(float)cx + ox, (float)cy + oy, 2.0f * r, 2.0f * s->prhy[i]},
                              (Vector2){r, s->prhy[i]}, deg, c);
+        } else if (g_spr.on && (s->prfriendly[i] ? g_spr.bullet.id : g_spr.bullet_enemy.id) != 0) {
+            bt_spr_draw(s->prfriendly[i] ? g_spr.bullet : g_spr.bullet_enemy,
+                        (float)cx, (float)cy, sc, deg, 0, WHITE);
         } else {
             DrawCircle(cx, cy, s->prrad[i] > 0.0f ? s->prrad[i] * sc : 4.0f, c);
         }
     }
+    /* Consumables (fruit/box) as their own art, matching the CUDA viewer. */
+    for (int i = 0; i < BT_MAX_CONS; i++) {
+        if (!s->conalive[i]) continue;
+        if (g_spr.on) {
+            bt_spr_draw(s->conkind[i] == 0 ? g_spr.fruit : g_spr.box,
+                        s->conx[i] * sc, s->cony[i] * sc, sc, 0.0f, 0, WHITE);
+            continue;
+        }
+        DrawRectangle((int)(s->conx[i] * sc) - 5, (int)(s->cony[i] * sc) - 5, 10, 10,
+                      (Color){120, 230, 150, 255});
+    }
     {
-        Texture2D* bt = bt_bull_icon();
+        /* The game's own player picture: shared potato body/legs plus THIS run's
+         * character appearance layers, stacked in player.gd apply_items_effects'
+         * depth order (tail/back behind, mouth/eyes/front in front), mirrored on
+         * the movement direction. The character icon is the fallback. */
+        float px = s->px * sc, py = s->py * sc;
+        int pflip = s->player_facing < 0 ? 1 : 0;
+        unsigned short pcid = bt_render_char(s);
+        if (g_spr.on && g_spr.potato.id != 0) {
+            bt_spr_draw(g_spr.chr_tail[pcid], px, py, sc, 0.0f, pflip, WHITE);
+            bt_spr_draw(g_spr.chr_back[pcid], px, py, sc, 0.0f, pflip, WHITE);
+            bt_spr_draw(g_spr.legs, px, py + 18.0f * sc, sc, 0.0f, pflip, WHITE);
+            bt_spr_draw(g_spr.potato, px, py, sc, 0.0f, pflip, WHITE);
+            bt_spr_draw(g_spr.chr_mouth[pcid], px, py, sc, 0.0f, pflip, WHITE);
+            bt_spr_draw(g_spr.chr_eyes[pcid], px, py, sc, 0.0f, pflip, WHITE);
+            bt_spr_draw(g_spr.chr_front[pcid], px, py, sc, 0.0f, pflip, WHITE);
+        } else {
+        Texture2D* bt = bt_character_icon(s->character);
         int cx = (int)(s->px * sc), cy = (int)(s->py * sc);
         if (bt) {
             float sz = 44.0f;
@@ -304,6 +421,7 @@ void puf_render(Brotato* env) {
             DrawTexturePro(*bt, src, dst, (Vector2){0, 0}, 0.0f, WHITE);
         } else {
             DrawCircle(cx, cy, 14, (Color){235, 210, 120, 255});
+        }
         }
     }
     DrawCircleLines((int)(s->px * sc), (int)((s->py + BT_EXPLODE_OFF_Y) * sc), (int)(BT_EXPLODE_R * sc),
@@ -315,13 +433,17 @@ void puf_render(Brotato* env) {
     for (int i = 0; i < (int)s->wpn_count && i < BT_SLOTS; i++) {
         unsigned short wid = s->wpn_id[i];
         if (s->wpn_melee_shooting[i]) {
-            float ox = 0.0f, oy = 0.0f, rot = 0.0f;
+            float ox = 0.0f, oy = 0.0f, rot = 0.0f, rx, ry;
             bt_melee_visual(s, i, &ox, &oy, &rot);
-            float sx = (float)(s->px + ox) * sc, sy = (float)(s->py + oy) * sc;
+            /* bt_melee_visual's offset is measured from the weapon ROOT
+             * (bt_melee_origin), not from the player centre. */
+            bt_melee_origin(s, (int)s->wpn_count, i, &BT_WEAPON_GEOM[BT_WEAPONS[wid].geom],
+                            &rx, &ry);
+            float sx = (float)(rx + ox) * sc, sy = (float)(ry + oy) * sc;
             Color wc = s->wpn_melee_hit_on[i] ? (Color){255, 240, 160, 220}
                                               : (Color){200, 200, 210, 120};
-            DrawRectanglePro((Rectangle){sx, sy, 34.0f, 6.0f}, (Vector2){0, 3},
-                             rot * 57.2957795f, wc);
+            DrawRectanglePro((Rectangle){sx - 17.0f, sy - 3.0f, 34.0f, 6.0f},
+                             (Vector2){17, 3}, rot * 57.2957795f, wc);
         }
         int bx = BT_WINDOW - 44 - i * 40, by = BT_HEIGHT - 40;
         Texture2D* ic = bt_weapon_icon(wid);
@@ -501,7 +623,7 @@ void puf_init(Env* env, Dict* kwargs) {
     /* Seed input: the harness (metal_env) writes env->rng before puf_init. Keep
      * the historical fallback exactly so env i matches the CPU trainer. */
     if (env->rng == 0) env->rng = 1u + (unsigned int)env->tag;
-    bt_core_init(&env->state, (bt_u64)env->rng, zone, shop_steps, character, starting_weapon,
+    bt_core_init_rng(&env->state, (bt_u64)env->rng, zone, shop_steps, character, starting_weapon,
                  (unsigned char)audio_rng);
     /* Set after bt_core_init (whose arity stays unchanged); bt_core_reset
      * preserves it, and the prologue draws no particle randomness. */

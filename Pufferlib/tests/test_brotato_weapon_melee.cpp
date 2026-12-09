@@ -79,6 +79,32 @@ static void place_hurt(int slot, int kind, float hx, float hy) {
     A.ey[slot] = hy - G->hurt_y;
 }
 
+/* weapon.gd:192-195 defers EVERY Weapon's shot: the _physics_process pass only
+ * DECIDES (bt_melee_step) and the frame-wide MessageQueue flush performs the
+ * swing's draws (bt_melee_flush) after the deferred hurt handlers.  These
+ * fixtures drive the module directly instead of through bt_core_step, so they
+ * must drain that flush to observe a swing, exactly as the real frame does
+ * (mirrors ranged_frame() in tests/test_brotato_weapon_ranged.cpp). */
+static void melee_frame(BtState* s, int moving, float move_dir_x) {
+    /* The frame boundary FIRST: the flush delivers the hits detected in the
+     * previous frame (unit.gd:610-611 defers the Hurtbox handler), then the
+     * _physics_process pass runs.  A hit therefore damages one frame after the
+     * overlap is seen, exactly as in the game -- the fixture has to advance the
+     * tick or the queue would never drain.
+     *
+     * bt_core_step runs the melee overlap scans for the PREVIOUS frame's stored
+     * pose at the very front of the frame, before the enemy bodies move and
+     * before this frame's bt_melee_step (the engine's Area2D reports the pair one
+     * frame after the state that formed it; see wpn_melee_scan_* in
+     * brotato_state.h).  The scan queues with the tick it runs in, so it must be
+     * called BEFORE the increment to land in the same drain window as the game's. */
+    bt_melee_scan_deferred(s);
+    s->ticks++;
+    bt_melee_mhit_drain(s);
+    bt_melee_step(s, moving, move_dir_x);
+    bt_melee_flush(s);
+}
+
 /* Weapon origin for a single-slot loadout (attach layout "1 weapon"). */
 #define MELEE_WX(s) ((s)->px)
 #define MELEE_WY(s) ((s)->py + 6.0f)
@@ -321,9 +347,15 @@ static void test_engine_frame_accounting(void) {
                       &px, &py, &rot, &hit, &phase);
         check(hit == 1 && rec_f + 1 == 8, "claw: hitbox live from engine frame 8 (oracle)");
         int hit_end = rec_f + 1 + out_f + 1;
-        int swing_end = hit_end + back_f;
+        /* The render runs on the ADVANCED swing clock: the frame that starts the
+         * swing renders clock t = 1 (the tween's first step lands inside it), so
+         * engine frame F renders clock F + 1 and the header's swing_end is the
+         * clock of the flag-off frame, i.e. engine frame swing_end - 1.  See the
+         * frame-phase note in bt_melee_step and the measured engine dump
+         * (rng2_enemy_diag.jsonl: the shot frame 172 holds the t = 1 pose). */
+        int swing_end = hit_end + back_f + 1;
         check(hit_end - 1 == 24, "claw: last live frame is 24 (oracle)");
-        check(swing_end == 38, "claw: set_shooting(false) on engine frame 38 (oracle attack_frames 39)");
+        check(swing_end - 1 == 38, "claw: set_shooting(false) on engine frame 38 (oracle attack_frames 39)");
         set_swing(s0, (float)(hit_end - 1), cst.recoil_duration, atk, bt_melee_back_duration(cst.atk_spd),
                   (float)cst.recoil, (float)cst.max_range, 0, 0.0f);
         bt_melee_anim(&A, s0, BT_MELEE_ANIM_THRUST, &BT_WEAPON_GEOM[BT_WEAPONS[claw].geom],
@@ -359,7 +391,8 @@ static void test_knockback_attacker_is_player(void) {
     /* unit.gd:281 feeds the VICTIM's own `global_position` into the weighted
      * direction: its Node transform, which for a MODE_CHARACTER enemy lags the
      * integrated body by one physics step (brotato_state.h:749-765).  This
-     * fixture drives bt_melee_step directly -- no bt_core_step, so no per-frame
+     * fixture drives melee_frame (bt_melee_step + bt_melee_flush) directly --
+     * no bt_core_step, so no per-frame
      * ehx/ehy refresh -- so it states the two positions explicitly and keeps
      * them far apart: the knockback must follow the LAGGED one. */
     A.ehx[0] = A.ex[0]; A.ehy[0] = A.ey[0] - 20.0f;
@@ -367,7 +400,7 @@ static void test_knockback_attacker_is_player(void) {
     bt_weapon_stats(&A, 0, &st);
     int frames = 0;
     float hp0 = A.ehp[0];
-    while (frames < 40 && A.ehp[0] >= hp0 - 1e-4f) { bt_melee_step(&A, 0, 0.0f); frames++; }
+    while (frames < 40 && A.ehp[0] >= hp0 - 1e-4f) { melee_frame(&A, 0, 0.0f); frames++; }
     check(A.ehp[0] < hp0 - 1e-4f, "hatchet hit lands on the fixture enemy");
     float rot = A.wpn_melee_rot[0];
     BtVec2 hbdir = bt_v2(bt_cosf(rot), bt_sinf(rot));
@@ -419,7 +452,7 @@ static void test_thrust_hit_once(void) {
     int frames = 0, hits = 0;
     float first_drop = 0.0f;
     while (frames < 60 && hits == 0) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.ehp[0] < hp0 - 1e-4f) { hits++; first_drop = hp0 - A.ehp[0]; }
         frames++;
     }
@@ -430,7 +463,7 @@ static void test_thrust_hit_once(void) {
 
     float hp1 = A.ehp[0];
     int extra = 0;
-    for (int i = 0; i < 20; i++) { bt_melee_step(&A, 0, 0.0f); if (A.ehp[0] < hp1 - 1e-4f) extra++; }
+    for (int i = 0; i < 20; i++) { melee_frame(&A, 0, 0.0f); if (A.ehp[0] < hp1 - 1e-4f) extra++; }
     check(extra <= 1, "per-swing hit gating: at most a new swing re-hits");
 }
 
@@ -449,7 +482,7 @@ static void test_sweep_multi_target(void) {
     place_hurt(2, kind, MELEE_WX(&A) - 400.0f, MELEE_WY(&A));   /* outside detection */
 
     float h0 = A.ehp[0], h1 = A.ehp[1], h2 = A.ehp[2];
-    for (int i = 0; i < 40; i++) bt_melee_step(&A, 0, 0.0f);
+    for (int i = 0; i < 40; i++) melee_frame(&A, 0, 0.0f);
 
     check(A.ehp[0] < h0 - 1e-4f, "sweep hits the near enemy on the arc");
     check(A.ehp[1] < h1 - 1e-4f, "sweep hits the far enemy on the arc");
@@ -481,7 +514,7 @@ static void test_repeat_cadence(void) {
     float prev = A.ehp[0];
     int hits = 0;
     for (int i = 0; i < 120; i++) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.ehp[0] < prev - 1e-4f) hits++;
         prev = A.ehp[0];
         if (!A.ealive[0]) break;
@@ -496,7 +529,7 @@ static void test_repeat_cadence(void) {
     A.wpn_cd[0] = 0.0f;
     place_hurt(0, kind, MELEE_WX(&A) + 150.0f, MELEE_WY(&A));
     float h = A.ehp[0];
-    for (int i = 0; i < 60; i++) bt_melee_step(&A, 1, 1.0f);
+    for (int i = 0; i < 60; i++) melee_frame(&A, 1, 1.0f);
     check(A.ehp[0] < h - 1e-4f, "fires while moving (can_attack_while_moving default 1)");
 
     reset_world();
@@ -505,7 +538,7 @@ static void test_repeat_cadence(void) {
     A.scalar_effect[BT_ISTR_CAN_ATTACK_WHILE_MOVING] = 0.0f;
     place_hurt(0, kind, MELEE_WX(&A) + 150.0f, MELEE_WY(&A));
     float h2 = A.ehp[0];
-    for (int i = 0; i < 60; i++) bt_melee_step(&A, 1, 1.0f);
+    for (int i = 0; i < 60; i++) melee_frame(&A, 1, 1.0f);
     check(!(A.ehp[0] < h2 - 1e-4f), "no fire while moving when capability is zeroed");
 }
 
@@ -530,7 +563,7 @@ static void test_alternation(void) {
     place_hurt(0, kind, MELEE_WX(&A) + 100.0f, MELEE_WY(&A));
     int seen_anim = 0;
     for (int i = 0; i < 120; i++) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.wpn_melee_anim[0] != BT_MELEE_ANIM_IDLE) seen_anim = A.wpn_melee_anim[0];
         if (A.wpn_melee_atk[0] != st.attack_type) break;
     }
@@ -583,7 +616,7 @@ static int strike_once(unsigned short wid, int kind, float dist) {
     A.ehp[0] = 1.0e6f; A.emax[0] = 1.0e6f;
     float h0 = A.ehp[0];
     for (int i = 0; i < 90; i++) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.ehp[0] < h0 - 1e-4f) return 1;
     }
     return 0;
@@ -609,7 +642,7 @@ static void test_onhit_children(void) {
         float h0 = A.ehp[0];
         int hit = 0;
         for (int i = 0; i < 60 && !hit; i++) {
-            bt_melee_step(&A, 0, 0.0f);
+            melee_frame(&A, 0, 0.0f);
             if (A.ehp[0] < h0 - 1e-4f) hit = 1;
         }
         check(hit, "lightning_shiv strike damages the target");
@@ -671,7 +704,7 @@ static void test_onhit_children(void) {
         float h0 = A.ehp[0], h1 = A.ehp[1];
         int hit0 = 0, hit1 = 0, removed = 0;
         for (int i = 0; i < 120 && !hit1; i++) {
-            bt_melee_step(&A, 0, 0.0f);
+            melee_frame(&A, 0, 0.0f);
             float r = 0.0f;
             bt_wproj_step(&A, &r);
             if (!hit0 && A.ehp[0] < h0 - 1e-4f) hit0 = 1;
@@ -704,7 +737,7 @@ static void test_hit_identity_gate(void) {
     float prev = A.ehp[0];
     int first = 0;
     for (int i = 0; i < 40 && !first; i++) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.ehp[0] < prev - 1e-4f) first = 1;
     }
     check(first, "sweep hits the enemy inside its arc");
@@ -720,7 +753,7 @@ static void test_hit_identity_gate(void) {
     float hp1 = A.ehp[0];
     int same_rehit = 0;
     for (int i = 0; i < 4 && A.wpn_melee_hit_on[0]; i++) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.ehp[0] < hp1 - 1e-4f) same_rehit = 1;
     }
     check(!same_rehit, "same source node is not hit twice in one swing");
@@ -732,7 +765,7 @@ static void test_hit_identity_gate(void) {
     float hp2 = A.ehp[0];
     int new_hit = 0;
     for (int i = 0; i < 10 && !new_hit && A.wpn_melee_hit_on[0]; i++) {
-        bt_melee_step(&A, 0, 0.0f);
+        melee_frame(&A, 0, 0.0f);
         if (A.ehp[0] < hp2 - 1e-4f) new_hit = 1;
     }
     check(new_hit, "a new node in the same actor slot is hittable within the same swing");
@@ -773,7 +806,7 @@ static void crit_kill_run(int with_gold_row, int row,
     float m0 = A.materials;
     int c0 = A.matcount;
     float x0 = A.xp;
-    for (int i = 0; i < 40; i++) bt_melee_step(&A, 0, 0.0f);
+    for (int i = 0; i < 40; i++) melee_frame(&A, 0, 0.0f);
     *purse_delta = A.materials - m0;
     *coin_delta = A.matcount - c0;
     *xp_delta = A.xp - x0;
@@ -1008,8 +1041,8 @@ static void test_melee_hits_neutral_tree(void) {
      * `_pending_die = true`), so the unit stays `ealive` until the engine
      * flushes its MessageQueue at the END of the frame -- the sim's equivalent
      * is bt_drain_kill_q (bt_core_step drains once per tick, brotato_core.h),
-     * which a bare bt_melee_step fixture must model itself. */
-    while (frames < 200 && A.ealive[0]) { bt_melee_step(&A, 0, 0.0f); bt_drain_kill_q(&A); frames++; }
+     * which a bare melee_frame fixture must model itself. */
+    while (frames < 200 && A.ealive[0]) { melee_frame(&A, 0, 0.0f); bt_drain_kill_q(&A); frames++; }
     check(!A.ealive[0], "the melee swing damages and kills a neutral tree");
     check(BT_NEUTRAL_HITS(&A, 0) >= 1, "the tree's own hit tally advanced (neutral.gd:23)");
     check(frames > 6, "the tree dies from a real swing, not on frame 0");
@@ -1112,6 +1145,146 @@ static void test_chance_pct(void) {
     check(bt_chance_pct(&A, 100) == 1, "candy-bag row (chance 100) always fires");
 }
 
+/* =========================================================================
+ * 17. The melee swing belongs to the frame FLUSH, after the deferred hurt
+ *     handler.  weapon.gd:192-195 defers EVERY Weapon's shot (the shared base
+ *     class), and main.cpp:2389-2406 runs flush_queries before iteration, so
+ *     unit.gd:610-611's hurt handler is queued first and the single FIFO runs
+ *     it first: its two draws (player.gd:302 dodge randf, player.gd:440 hurt
+ *     pick) sit between the decision and the swing's two (accuracy spread
+ *     weapon.gd:344-346, get_next_cooldown weapon.gd:315).  The two fixtures
+ *     below are identical -- same seed, same weapon, same target, same frame --
+ *     except that H has a queued contact.  If the swing drew before the hurt
+ *     (the pre-fix inline order) both cooldowns would be identical.
+ * ========================================================================= */
+/* =========================================================================
+ * should_shoot's band test truncates the distance to int.
+ *
+ * `Utils.is_between(number: int, min_value: int, max_value: int, including
+ * := true)` (singletons/utils.gd:298-302) declares its arguments INT, so
+ * GDScript narrows `_current_target[1]` toward zero BEFORE comparing.  A target
+ * 0.4 px beyond `max_range + 50` therefore still fires (int(250.4) = 250 <=
+ * 250), which a float compare rejects.  Measured in the retail Knight campaign
+ * run: the game's logged `_current_target[1]` was 250.195923 against max_range
+ * 200, it fired, and the core did not — the first swing sat at 173 instead of
+ * the retail 172.  The ranged path already reproduced this with a C int cast
+ * (brotato_weapon_ranged.h:630-640, verified on the pinned engine); the melee
+ * path was still comparing floats.
+ * ========================================================================= */
+/* =========================================================================
+ * The swing's overlap damages one frame LATER, not in the frame it is seen.
+ *
+ * unit.gd:610-611 connects each Hurtbox's `area_entered` to a function that
+ * `call_deferred`s the real handler, so the damage lands in the next frame's
+ * MessageQueue flush.  Measured on the retail Knight capture with the game's own
+ * logged hitbox: at tick 182 its rect already contained the target's hurt centre
+ * (rect centre (1241.411, 876.213), rot 93.70 deg, half-extents (112, 32);
+ * target local (94.23, 0.20)) and the damage still landed at 183.  The core used
+ * to damage in the detection frame, which put every melee kill one frame early.
+ * ========================================================================= */
+static void test_melee_hit_is_deferred_one_frame(void) {
+    reset_world();
+    int kind = find_kind("baby_alien");
+    unsigned short knife = wid_of("weapon_knife_1");
+    int slot = bt_weapon_add(&A, knife, 0, 0.0f);
+    check(slot == 0, "knife occupies slot 0");
+    A.wpn_cd[0] = 0.0f;
+    float ex = MELEE_WX(&A) + 40.0f, ey = MELEE_WY(&A);
+    bt_spawn_kind_at(&A, 1, kind, ex, ey, 0);
+    A.ex[1] = ex; A.ey[1] = ey; A.ehx[1] = ex; A.ehy[1] = ey;
+    float hp0 = A.ehp[1];
+    check(hp0 > 0.0f, "the fixture target starts alive");
+
+    int detect_tick = -1;
+    for (int f = 0; f < 60 && detect_tick < 0; f++) {
+        melee_frame(&A, 0, 1.0f);
+        if (A.wpn_melee_hit_on[0] && A.ehp[1] == hp0) detect_tick = A.ticks;
+    }
+    check(detect_tick > 0, "the swing's hitbox reported the overlap");
+    check(A.ehp[1] == hp0, "the overlap frame itself does NOT damage (deferred)");
+    melee_frame(&A, 0, 1.0f);
+    check(A.ehp[1] < hp0, "the damage lands on the next frame's flush");
+}
+
+static void test_band_test_truncates_to_int(void) {
+    reset_world();
+    unsigned short knife = wid_of("weapon_knife_1");
+    int slot = bt_weapon_add(&A, knife, 0, 0.0f);
+    check(slot == 0, "knife occupies slot 0");
+    BtPlayerWeaponStats st;
+    check(bt_weapon_stats(&A, 0, &st), "knife stats resolve");
+    float max_r = (float)st.max_range;
+    int kind = find_kind("baby_alien");
+    check(kind > 0, "baby_alien kind resolves");
+
+    /* 0.4 px OUTSIDE the band: int(d) == max_range + 50 -> the game fires. */
+    A.wpn_cd[0] = 0.0f;
+    bt_spawn_kind_at(&A, 1, kind, MELEE_WX(&A) + max_r + 50.4f, MELEE_WY(&A), 0);
+    A.ex[1] = MELEE_WX(&A) + max_r + 50.4f;
+    A.ey[1] = MELEE_WY(&A);
+    A.ehx[1] = A.ex[1]; A.ehy[1] = A.ey[1];
+    melee_frame(&A, 0, 1.0f);
+    check(A.wpn_melee_shooting[0] == 1 || A.wpn_melee_shots[0] == 1,
+          "a target 0.4 px outside max_range+50 still swing-starts (int truncation)");
+
+    /* 1.4 px outside: int(d) == max_range + 51 -> no swing. */
+    A.wpn_melee_shooting[0] = 0;
+    A.wpn_melee_shots[0] = 0;
+    A.wpn_melee_phase[0] = 0;
+    A.wpn_melee_t[0] = 0.0f;
+    A.wpn_cd[0] = 0.0f;
+    A.ex[1] = MELEE_WX(&A) + max_r + 51.4f;
+    A.ey[1] = MELEE_WY(&A);
+    A.ehx[1] = A.ex[1]; A.ehy[1] = A.ey[1];
+    melee_frame(&A, 0, 1.0f);
+    check(A.wpn_melee_shooting[0] == 0 && A.wpn_melee_shots[0] == 0,
+          "a target 1.4 px outside does not swing");
+}
+
+static void test_melee_deferred_swing_order(void) {
+    int kind = find_kind("chaser");
+    unsigned short spear = wid_of("weapon_spear_1");
+    check(spear != BT_WEAPON_NONE, "spear fixture for the deferred-swing order");
+
+    reset_world();
+    bt_weapon_add(&A, spear, 0, 0.0f);
+    A.wpn_cd[0] = 0.0f;
+    place_hurt(0, kind, MELEE_WX(&A) + 150.0f, MELEE_WY(&A));
+    A.ehp[0] = 1.0e6f; A.emax[0] = 1.0e6f;
+    {
+        BtPlayerWeaponStats st;
+        bt_weapon_stats(&A, 0, &st);
+        /* get_max_rand_cooldown = min(count*cooldown/5, count*5) > 0, so the
+         * cooldown draw is a real rand_range and a shifted stream is visible. */
+        check(st.cooldown > 5, "the fixture's cooldown range is non-degenerate");
+    }
+
+    static BtState H, N;
+    int eslot = -1;
+    for (int i = 0; i < BT_MAX; i++) if (A.ealive[i]) { eslot = i; break; }
+    check(eslot >= 0, "the fixture has its target enemy");
+
+    H = A;
+    N = A;
+    H.epend = (short)eslot;
+    H.e_contact[eslot] = 1;      /* the contact this frame's flush applies */
+    H.iframe = 0.0f; N.iframe = 0.0f;
+    H.p_hurtbox_frames = 0.0f; N.p_hurtbox_frames = 0.0f;
+
+    float obs[BT_OBS_SIZE];
+    float rew = 0.0f, term = 0.0f;
+    bt_core_step(&H, 0, obs, &rew, &term);
+    bt_core_step(&N, 0, obs, &rew, &term);
+
+    check(H.wpn_melee_shooting[0] == 1 && N.wpn_melee_shooting[0] == 1,
+          "the decided swing started in both states");
+    check(H.wpn_melee_shots[0] == 1 && N.wpn_melee_shots[0] == 1,
+          "the decided swing is fired by the flush in both states");
+    check(H.wpn_cd[0] != N.wpn_cd[0],
+          "the hurt's two draws precede the swing's two (cooldown draw shifts)");
+    check(H.hp < N.hp, "the queued contact is the only semantic difference");
+}
+
 int main(void) {
     printf("test_brotato_weapon_melee\n");
     test_thrust_animation();
@@ -1133,6 +1306,9 @@ int main(void) {
     test_melee_hits_neutral_tree();
     test_explosion_source_credit();
     test_chance_pct();
+    test_melee_deferred_swing_order();
+    test_band_test_truncates_to_int();
+    test_melee_hit_is_deferred_one_frame();
     printf("  %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

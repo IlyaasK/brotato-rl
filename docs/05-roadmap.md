@@ -32,3 +32,9 @@ one engineer with CUDA familiarity. Oracle work is non-negotiable and first.
 - Whether shop autos (combine, auto-equip) run on host side or in-env.
 - Naming for the C/CUDA project (placeholder: `cristal`, `potato-sim`).
 - Repo/ToS posture: sim owns no game assets; data-driven tables regenerated locally.
+
+## Outcome Summary (Achieved)
+
+- **M0–M1 (Oracle & Bridge):** Full `247`-item / `77`-weapon / `66`-enemy C/CUDA parity core (`Pufferlib/ocean/brotato/`) + headless Godot 3.7 mod (`rlbridge-headlessrl`) with `74+` automated parity tests.
+- **M4–M6 (`brotato_fast` SoA GPU Engine + Learned Shop):** `3.7M` env steps/s (`7.4M` FPS at `K=2`, `4,096` envs on a single RTX 5070) with a `612.5K`-parameter `D=32` Count-Aware DeepSets + `L=2` MinGRU + `6`-head Pointer-Network Decoder + Decoupled Critic (`35.08` mean wave, `84.4%` Danger-5 win rate in sim).
+- **M8 (Zero-Shot Real-Game Transfer):** **`22.63` mean wave**, **`100%` (`8/8`) Wave 11 Elite clear**, **`50%` (`4/8`) full Danger-5 Campaign/Endless victory**, and **Wave `35` (`12,722` kills)** inside unmodified retail Godot 3.7 via `eval_game.py` + `gdnative_policy.cpp`, plus live browser WebAssembly deployment at [ilya.as/brotato](https://ilya.as/brotato).

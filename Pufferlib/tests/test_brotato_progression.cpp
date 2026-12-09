@@ -367,7 +367,7 @@ int main() {
         for (int c = 0; c < BT_MAX_CONS; c++) state.conalive[c] = 0;
         bt_spawn_kind_at(&state, 0, 0, state.px + 40.0f, state.py, 0);
         bt_spawn_kind_at(&state, 1, 0, state.px - 40.0f, state.py, 0);
-        state.e_hold_tick[0] = state.e_hold_tick[1] = 0xFFFFu;
+        state.e_hold_tick[0] = state.e_hold_tick[1] = -1;
         check(state.ecount == 2, "two live enemies before the expiry frame");
         bt_progress_end_wave(&state);
         check(state.ecount == 0, "the expiry frame kills them: the living count snaps to 0");

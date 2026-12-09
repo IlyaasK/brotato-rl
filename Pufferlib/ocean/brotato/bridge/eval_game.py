@@ -1540,7 +1540,11 @@ def run_sim_episode(binary: Path, seed: int, character: int, weapon: int,
     metrics["endless"] = endless
     metrics["action_mode"] = action_mode
     if endless:
-        metrics["flags"].append("endless")
+        # `endless` is the run configuration the eval exists to measure, applied
+        # to BOTH sides symmetrically -- not a smoke intervention.  It is
+        # reported as a descriptor so it is displayed but never excludes the row
+        # from the parity means (see EVAL.md "Interventions are flagged").
+        metrics["descriptors"].append("endless")
     metrics["audio_rng"] = int(audio_rng)
     metrics["particles_rng"] = int(particles_rng)
     if int(particles_rng) != 0:
@@ -1990,6 +1994,7 @@ def new_metrics(seed: int, source: str) -> dict:
         "scenes": [],
         "check_ok": None,
         "flags": [],
+        "descriptors": [],
         "notes": [],
     }
 
@@ -2044,36 +2049,50 @@ def run_launcher(launcher: Path, env: dict, display_num: int = 199,
     instantiated").  Wrapping the whole script (when DISPLAY is unset and
     xvfb-run exists) gives the build a display too, and run_game.sh then sees
     DISPLAY set and does not wrap a second time.
+
+    The display number is *reserved* for the whole launch (reserve_display).  An
+    explicit `-n` is required on this host (never `-a`: >100 stale
+    /tmp/.X11-unix/X* sockets make `-a` pick an unusable number), but an
+    unreserved `-n <d>` is exactly the collision that lost an episode: xvfb-run
+    never checks that its own Xvfb came up, so a second episode silently used the
+    first one's server and lost it when the first episode's xvfb-run ran
+    `kill $XVFBPID` (line 185).  Holding the reservation makes that impossible.
     """
+    def with_xvfb(n: int) -> list:
+        return ["xvfb-run", "-n", str(n), "-s", "-screen 0 %s"
+                % env.get("BROTATO_XVFB_SCREEN", "1280x720x24"),
+                "bash", str(launcher)]
+
     cmd = ["bash", str(launcher)]
     wraps = (not env.get("DISPLAY") and env.get("BROTATO_XVFB", "auto") != "0"
              and shutil.which("xvfb-run"))
-    if wraps:
-        # An EXPLICIT display number, never -a: this host carries >100 stale
-        # /tmp/.X11-unix/X* sockets, and xvfb-run -a picks one of those numbers,
-        # Xvfb fails to bind, and the engine then reports the display as
-        # unavailable (which reads like a broken X server).  One number per
-        # episode keeps parallel episodes apart.
-        cmd = ["xvfb-run", "-n", str(display_num), "-s", "-screen 0 %s"
-               % env.get("BROTATO_XVFB_SCREEN", "1280x720x24")] + cmd
-    # A display that failed to bind looks exactly like a broken pack ("X11 Display
-    # is not available" -> "the bridge was never instantiated" -> parse check
-    # FAILED), which would be a false pre-land failure under display contention.
-    # Retry on a fresh display number instead of trusting that verdict; every
-    # check is re-run, never skipped.
-    attempts = kwargs.pop("display_attempts", 3)
-    result = None
-    for attempt in range(max(1, attempts)):
-        result = subprocess.run(cmd, env=env, cwd=str(REPO), **kwargs)
-        text = (result.stdout or "") + (result.stderr or "")
-        if not wraps or "X11 Display is not available" not in text:
-            return result
-        if attempt + 1 < attempts:
-            display_num += 700
-            cmd = ["xvfb-run", "-n", str(display_num), "-s", "-screen 0 %s"
-                   % env.get("BROTATO_XVFB_SCREEN", "1280x720x24"),
-                   "bash", str(launcher)]
-    return result
+    lock = None
+    try:
+        if wraps:
+            display_num, lock = reserve_display(display_num)
+            cmd = with_xvfb(display_num)
+        # A display that failed to bind looks exactly like a broken pack ("X11
+        # Display is not available" -> "the bridge was never instantiated" ->
+        # parse check FAILED), which would be a false pre-land failure under
+        # display contention.  This retry is scoped to that *startup*
+        # availability verdict only: an episode that started and then lost its
+        # server is NOT retried, so a real fault keeps its own failed
+        # logs/captures and stays rejected instead of being masked.
+        attempts = kwargs.pop("display_attempts", 3)
+        result = None
+        for attempt in range(max(1, attempts)):
+            result = subprocess.run(cmd, env=env, cwd=str(REPO), **kwargs)
+            text = (result.stdout or "") + (result.stderr or "")
+            if not wraps or "X11 Display is not available" not in text:
+                return result
+            if attempt + 1 < attempts:
+                lock.close()
+                display_num, lock = reserve_display(display_num + 700)
+                cmd = with_xvfb(display_num)
+        return result
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 BUILD_INPUT_SUFFIXES = (".gd", ".py", ".json", ".tscn", ".tres", ".cfg", ".sh",
@@ -2321,10 +2340,82 @@ def resolve_sim_weapon(run_root: Path, name: str) -> tuple[int, str]:
     return int(index), canonical
 
 
-def display_for(tag: str) -> int:
-    """A stable, per-invocation Xvfb display number in a high range."""
+def display_live(n: int) -> bool:
+    """True only when something is *actually* serving display :n.
+
+    A stale /tmp/.X<n>-lock or /tmp/.X11-unix/X<n> socket is harmless: Xvfb
+    removes a lock whose process is gone and binds the number anyway (verified on
+    this host, which carries >100 stale ones).  Only a live server is fatal, so
+    probe the socket and the lock's pid.
+    """
+    import socket
+    sock = "/tmp/.X11-unix/X%d" % n
+    if os.path.exists(sock):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        try:
+            s.connect(sock)
+            return True
+        except OSError:
+            pass
+        finally:
+            s.close()
+    try:
+        pid = int(Path("/tmp/.X%d-lock" % n).read_text().strip())
+    except (OSError, ValueError):
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def reserve_display(start: int) -> tuple:
+    """Reserve one free display number for the duration of a launch.
+
+    (number, open lock file with an exclusive flock held).  Probe-and-use is
+    racy: two concurrent harness invocations can both find :N free and both hand
+    it to xvfb-run, which is exactly the collision that lost the retail episode
+    on :414.  The flock is held for the whole launch, so a second process cannot
+    take the same number, and the kernel drops it if the holder dies -- unlike
+    X's own /tmp/.X<n>-lock it can never go stale.
+
+    `display_live` is still consulted first: a server started outside the harness
+    (a manual xvfb-run, a desktop session) holds no reservation.
+    """
+    import fcntl
+    n = max(200, int(start))
+    for candidate in range(n, n + 600):
+        if display_live(candidate):
+            continue
+        fh = open("/tmp/.brotato-xvfb-%d.lock" % candidate, "w")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()          # another invocation owns this number
+            continue
+        return candidate, fh
+    raise EvalError("no free Xvfb display number in [%d, %d)" % (n, n + 600))
+
+
+def display_for(tag: str, scope: str = "") -> int:
+    """The *preferred* Xvfb display number for this invocation and tag.
+
+    Only a preference; `run_launcher` reserves it and moves on when it is taken.
+    It must NOT be a pure function of the tag: two eval_game.py invocations with
+    the same --tag-prefix (a peer harness running its own evaluation, or a second
+    seed range) compute the same tag string for the same seed, and xvfb-run's
+    `-n` path never verifies that its own Xvfb came up -- so the second engine
+    silently attached to the first episode's server, and when that episode ended
+    xvfb-run's `kill $XVFBPID` (line 185) tore the server down under the
+    still-running engine ("X connection to :N broken", exit 1, no summary).
+    Mixing the run root and the pid in keeps the number stable within one
+    invocation and disjoint between concurrent ones.
+    """
     import zlib
-    return 200 + (zlib.crc32(tag.encode()) % 600)
+    key = "%s|%d|%s" % (scope, os.getpid(), tag)
+    return 200 + (zlib.crc32(key.encode()) % 600)
 
 
 def stage_shared(run_root: Path, force: bool, quiet: bool,
@@ -2354,7 +2445,8 @@ def stage_shared(run_root: Path, force: bool, quiet: bool,
     if not quiet:
         print("eval: staging retail inputs + building the patched pack (once)")
     proc = run_launcher(snapshot_launcher(run_root)[0], env,
-                        display_num=199, capture_output=True, text=True)
+                        display_num=display_for("stage", str(run_root)),
+                        capture_output=True, text=True)
     if proc.returncode != 0 or not marker.is_file():
         raise EvalError("staging/build failed (rc=%d):\n%s\n%s"
                         % (proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:]))
@@ -2434,17 +2526,46 @@ def run_game_episode(args, tag: str, seed: int, stage: Path,
         env["BROTATO_ENDLESS"] = "1"
     if args.invulnerable:
         env["BROTATO_RL_INVULNERABLE"] = "1"
+    if getattr(args, "fast_eval", False):
+        env["BROTATO_RL_FAST_EVAL"] = "1"
+        env.setdefault("BROTATO_XVFB_SCREEN", "160x120x16")
+    policy_srv = None
     if args.action_source == "policy":
         env["BROTATO_POLICY"] = "1"
         env["BROTATO_RL_POLICY_ARTIFACT"] = str(args.policy)
+        so_bin = HERE.parents[2] / "build" / "libbrotato_rl_policy.so"
+        srv_bin = HERE.parents[2] / "build" / "policy_server"
+        want_so = getattr(args, "native_policy", False)
+        if not want_so and args.policy is not None and Path(args.policy).is_file():
+            try:
+                head = Path(args.policy).read_text(encoding="utf-8", errors="ignore")[:2048]
+                if ('"brotato_fast_v44"' in head or '"brotato_fast_v45"' in head
+                        or '"brotato_fast_v46"' in head):
+                    want_so = True
+            except OSError:
+                pass
+        if want_so and so_bin.is_file():
+            env["BROTATO_RL_POLICY_SO"] = str(so_bin.resolve())
+        elif getattr(args, "native_policy", False) and srv_bin.is_file():
+            policy_srv = subprocess.Popen(
+                [str(srv_bin), "--artifact", str(args.policy), "--port", "0"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ready = policy_srv.stdout.readline().strip() if policy_srv.stdout else ""
+            parts = ready.split()
+            if len(parts) >= 2 and parts[0] == "READY" and parts[1].isdigit():
+                env["BROTATO_RL_POLICY_PORT"] = parts[1]
+            else:
+                policy_srv.terminate()
+                policy_srv = None
     if args.action_source == "file":
         # The mod consumes one id per physics frame (last integer of a line) and
         # fails boot on a bad stream, so both sides read the same file.
         env["BROTATO_RL_ACTION_FILE"] = str(args.action_file.resolve())
 
     started = time.time()
+    display_num = display_for(tag, str(args.run_root))
     try:
-        proc = run_launcher(launcher, env, display_num=display_for(tag),
+        proc = run_launcher(launcher, env, display_num=display_num,
                             capture_output=True, text=True,
                             timeout=args.watchdog + 120)
         rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
@@ -2452,10 +2573,18 @@ def run_game_episode(args, tag: str, seed: int, stage: Path,
         rc, stdout, stderr = 124, exc.stdout or "", exc.stderr or ""
         metrics["status"] = "bridge_failure"
         metrics["failure"] = "harness timeout after %ds" % (args.watchdog + 120)
+    finally:
+        if policy_srv is not None:
+            try:
+                policy_srv.terminate()
+                policy_srv.wait(timeout=3)
+            except Exception:
+                policy_srv.kill()
     metrics["wall_s"] = round(time.time() - started, 2)
     metrics["rc"] = rc
     (out_dir / ("harness.%s.log" % tag)).write_text(
-        (stdout or "") + "\n--- stderr ---\n" + (stderr or ""))
+        "harness: xvfb display :%d (run root %s)\n" % (display_num, args.run_root)
+        + (stdout or "") + "\n--- stderr ---\n" + (stderr or ""))
 
     summary = read_json(summary_path)
     trace_stats = parse_game_trace(trace, metrics)
@@ -2476,7 +2605,10 @@ def run_game_episode(args, tag: str, seed: int, stage: Path,
         metrics["flags"].append("invulnerable")
         metrics["notes"].append("invulnerable (DebugService; smoke only)")
     if getattr(args, "endless", False):
-        metrics["flags"].append("endless")
+        # Endless is the run configuration under test (both sides get it), not a
+        # smoke intervention: a descriptor is displayed but never excludes the
+        # row from the parity means (see EVAL.md "Interventions are flagged").
+        metrics["descriptors"].append("endless")
         metrics["notes"].append("endless (RunData.is_endless_run)")
     if getattr(args, "start_wave", 0):
         metrics["flags"].append("start_wave=%d" % args.start_wave)
@@ -2802,12 +2934,20 @@ def classify_game(metrics: dict, rc: int, summary, trace_stats: dict,
         metrics["status"] = "bridge_failure"
         metrics["failure"] = "%s: %s" % (failure, summary.get("failure_message", ""))
     elif summary is None and check.get("watchdog"):
-        # The engine was reaped by run_game.sh's wall-clock watchdog, so no
-        # summary was written; the partial trace is still usable and this is a
-        # wall-clock budget decision, not a bridge defect.
-        metrics["status"] = "bridge_warn"
-        metrics["failure"] = ("watchdog expired (raise --watchdog or lower "
-                              "--max-seconds); no bridge summary")
+        # The engine was reaped by run_game.sh's wall-clock watchdog before it
+        # reached its own end, so no summary was written.  Its partial metrics are
+        # NOT a completed score: the episode may have been stuck (seed 2 spent
+        # 26117 of 30995 ticks in a level-up/crate loop whose every action the
+        # game rejected, and was killed at 1806 s), and the trace's last wave /
+        # kills / materials are a snapshot of a run that never finished.  Fail
+        # closed and keep the row out of the aggregates; the partial trace stays
+        # on disk as evidence.  A run that legitimately reaches the *simulated*
+        # tick budget ends itself with a summary (reason "tick_budget"), so it
+        # never arrives here.
+        metrics["status"] = "bridge_failure"
+        metrics["failure"] = ("watchdog expired with no bridge summary "
+                              "(the episode never reached its own end; partial "
+                              "trace kept as evidence, metrics not a score)")
     elif summary is None:
         metrics["status"] = "bridge_failure"
         metrics["failure"] = "no bridge summary written"
@@ -2857,6 +2997,27 @@ def classify_game(metrics: dict, rc: int, summary, trace_stats: dict,
                                max(0, (metrics["death_wave"] or trace_stats["max_wave"]) - 1))
     if not metrics["won"] and metrics["death_wave"] is None:
         metrics["death_wave"] = trace_stats["max_wave"] if lost_marker else None
+
+    if summary is None:
+        # No summary: the episode never reached its own end (the wall-clock
+        # watchdog reaped it, or the bridge failed deliberately and the launcher
+        # withheld the canonical capture).  Nothing here is a *score*, and a
+        # fabricated 0 reads as "reached wave 0, died at tick 0" -- so every
+        # scored field becomes unknown, which the existing nullable formatting
+        # prints as `n/a`, and the row is a bridge_failure and therefore never
+        # aggregated.  The trace-derived numbers are deliberately NOT quoted here:
+        # run_game.sh only moves the capture onto the canonical path when the gate
+        # passed, so a canonical trace on disk at this moment can belong to an
+        # EARLIER episode of the same run root.  This run's own partial capture
+        # (if the launcher wrote one) is the raw evidence and is retained beside
+        # the trace.
+        metrics["notes"].append(
+            "no summary: the episode never reached its own end, so the scored "
+            "fields are n/a and this row is not aggregated; this run's partial "
+            "capture is retained beside the trace as raw evidence")
+        for key in ("waves_reached", "ticks", "materials", "level", "kills",
+                    "death_wave"):
+            metrics[key] = None
 
     # --- stalls -----------------------------------------------------------
     unexpected = [s for s in trace_stats["scenes"] if s not in KNOWN_SCENES]
@@ -2911,7 +3072,8 @@ def print_table(title: str, rows: list) -> None:
                  fmt(r["level_ups"], 2), fmt(r["ticks"], 6), (r["stall"] or "-")[:12],
                  fmt(r["wall_s"], 5),
                  r["status"] if r["status"] == "ok" else r["status"] + ":" + (r["failure"] or "")[:60],
-                 (" <" + ",".join(r["flags"]) + ">" if r["flags"] else ""),
+                 (" <" + ",".join(list(r.get("flags") or []) + list(r.get("descriptors") or []))
+                  + ">" if (r.get("flags") or r.get("descriptors")) else ""),
                  (" [" + ";".join(r["notes"]) + "]") if r["notes"] else ""))
 
 
@@ -3045,6 +3207,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-every", type=int, default=6,
                    help="bridge trace sampling (1 = every tick; default 6 keeps a "
                         "full run's trace readable)")
+    p.add_argument("--native-policy", action="store_true", default=True,
+                   help="run policy forward pass in native C++ sidecar build/policy_server "
+                        "over localhost TCP (~500x faster than GDScript loops; exact same retail game)")
+    p.add_argument("--no-native-policy", dest="native_policy", action="store_false",
+                   help="disable native C++ sidecar and run interpreted GDScript brotato_policy.gd")
+    p.add_argument("--fast-eval", action="store_true",
+                   help="fast retail eval preset: native C++ policy sidecar + sample_every=60 "
+                        "(same unmodified retail Brotato binary & physics)")
     p.add_argument("--character", "--game-char", dest="game_char",
                    default="character_bull",
                    help="character id for both sides (default character_bull; "
@@ -3125,6 +3295,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "fast_eval", False):
+        args.native_policy = True
+        if args.sample_every == 6:
+            args.sample_every = 240
     seeds = parse_seeds(args.seeds) if args.seeds else []
     if not args.sim_bench and not seeds:
         raise EvalError("--seeds is required (or use --sim-bench)")

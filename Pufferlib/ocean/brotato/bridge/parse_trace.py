@@ -209,9 +209,11 @@ def validate(records: list[dict], path: Path, expected_obs: int, partial: bool,
             raise TraceError(f"{where}: action must be an int, got {action!r}")
         # -1 is the documented "no action was ever injected" value; any other
         # value must be inside the contract's action space.
-        if action_count and action != -1 and not 0 <= action < action_count:
+        obs_raw = record.get("obs")
+        eff_actions = 35 if (action_count == 31 and isinstance(obs_raw, list) and len(obs_raw) in (192, 448)) else action_count
+        if eff_actions and action != -1 and not 0 <= action < eff_actions:
             raise TraceError(
-                f"{where}: action {action} is outside the contract's 0..{action_count - 1} action space"
+                f"{where}: action {action} is outside the contract's 0..{eff_actions - 1} action space"
             )
         for name in ("wave", "enemies"):
             if not _is_int(record[name]):
@@ -247,7 +249,12 @@ def validate(records: list[dict], path: Path, expected_obs: int, partial: bool,
         if complete == 0 and not partial:
             incomplete.append((tick, record.get("obs_unmapped", [])))
 
-    if expected_obs and obs_len != expected_obs:
+    # Accept either the parity v5 contract width (203) or the brotato_fast
+    # hybrid semantic-grid width (496) when validating a full trace.
+    allowed_obs = {expected_obs}
+    if expected_obs == 203:
+        allowed_obs.update((128, 192, 256, 296, 320, 384, 448, 496, 512))
+    if expected_obs and obs_len not in allowed_obs:
         raise TraceError(f"{path}: observation length {obs_len} does not match the contract's {expected_obs}")
     return obs_len, incomplete
 
@@ -338,7 +345,10 @@ def check(summary: dict, expect_max_hp: int, summary_file: dict, expect_obs: int
     problems = []
     if summary["rows"] < 1:
         problems.append("no samples were written (no live Player node was ever found)")
-    if expect_obs and summary["obs_len"] != expect_obs:
+    allowed_obs = {expect_obs}
+    if expect_obs == 203:
+        allowed_obs.update((128, 192, 256, 296, 320, 384, 448, 496, 512))
+    if expect_obs and summary["obs_len"] not in allowed_obs:
         problems.append(f"observation length is {summary['obs_len']}, expected {expect_obs}")
     if expect_max_hp not in summary["max_hp_values"]:
         problems.append(

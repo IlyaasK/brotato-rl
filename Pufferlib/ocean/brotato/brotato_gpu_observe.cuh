@@ -191,11 +191,13 @@ BT_HD static void btgo_observe_enemies(BT_DEVICE BtState* s, BT_DEVICE float* o,
     int lo = mem * chunk, hi = lo + chunk;
     if (hi > BT_MAX) hi = BT_MAX;
     int mine = 0;
-    for (int i = lo; i < hi; i++) mine += (s->ealive[i] || s->edying[i] != 0) ? 1 : 0;
+    for (int i = lo; i < hi; i++)
+        mine += !s->eneutral[i] && (s->ealive[i] || s->edying[i] != 0) ? 1 : 0;
     int base = btgo_excl_scan(mine, mem, bp, &scr->n);
     int pos = base;
     for (int i = lo; i < hi; i++) {
         if (!s->ealive[i] && s->edying[i] == 0) continue;
+        if (s->eneutral[i]) continue;
         float dx = s->ex[i] - s->px, dy = s->ey[i] - s->py;
         scr->ci[pos] = i;
         scr->cd[pos] = dx * dx + dy * dy;
@@ -233,7 +235,7 @@ BT_HD static void btgo_observe_enemies(BT_DEVICE BtState* s, BT_DEVICE float* o,
         if (f == 0)      v = (s->ex[e] - s->px) / BT_ARENA_W;
         else if (f == 1) v = (s->ey[e] - s->py) / BT_ARENA_H;
         else if (f == 2) v = s->ehp[e] / s->emax[e];
-        else if (f == 3) v = s->edmg[e] * 0.1f;
+        else if (f == 3) v = s->edmg[e] / 10.0f;
         else             v = (float)(s->eelite[e] == 1 ? 1 : 0);
         o[BT_OBS_PLAYER + BT_OBS_ITEMS + BT_OBS_UPGRADES + 5 * sl + f] = v;
     }
@@ -261,7 +263,7 @@ BT_HD static void btgo_observe_projectiles(BT_DEVICE BtState* s, BT_DEVICE float
             if (bpos != 0x7fffffff && bd < BT_OBS_PROJ_MAX_D2) {
                 o[base + 0] = (s->prx[bpos] - s->px) / BT_ARENA_W;
                 o[base + 1] = (s->pry[bpos] - s->py) / BT_ARENA_H;
-                o[base + 2] = s->prdmg[bpos] * 0.1f;
+                o[base + 2] = s->prdmg[bpos] / 10.0f;
                 s->pralive[bpos] = 2;
             } else {
                 o[base + 0] = 0.0f; o[base + 1] = 0.0f; o[base + 2] = 0.0f;
@@ -326,7 +328,7 @@ BT_HD static void btgo_observe_weapons(BT_DEVICE BtState* s, BT_DEVICE float* o,
             o[base + 1] = (float)s->wpn_tier[slot] * 0.25f;
             o[base + 2] = (float)def->kind;
             o[base + 3] = cd;
-            o[base + 4] = (float)st.damage * 0.1f;
+            o[base + 4] = (float)st.damage / 10.0f;
             o[base + 5] = (float)st.max_range / BT_ARENA_W;
             o[base + 6] = st.crit_chance;
             o[base + 7] = s->wpn_cursed[slot] ? 1.0f : 0.0f;
@@ -402,8 +404,8 @@ BT_HD static void btgo_observe_target(BT_DEVICE BtState* s, BT_DEVICE float* o,
     // stats: harvesting/100, luck/100, squashed endless factor, wave/50
     for (int k = mem; k < BT_OBS_T_STATS; k += bp) {
         float v;
-        if (k == 0)      v = s->harvest * 0.01f;
-        else if (k == 1) v = s->luck * 0.01f;
+        if (k == 0)      v = s->harvest / 100.0f;
+        else if (k == 1) v = s->luck / 100.0f;
         else if (k == 2) {
             float ef = bt_loot_endless_factor(s->wave);
             if (ef < 0.0f) ef = 0.0f;
@@ -491,14 +493,14 @@ BT_HD void btgo_observe_warp(BT_DEVICE BtState* s, BT_DEVICE float* o,
          * the shop (run_data.gd:295-298), exactly like bt_core_observe. */
         case 0:  v = (s->phase == 1 ? s->max_hp : s->hp) / s->max_hp; break;
         case 1:  v = s->max_hp * 0.015625f; break;
-        case 2:  v = s->regen * 0.0333333f; break;
-        case 3:  v = bt_core_stat_read(s, 2) * 0.05f; break;
+        case 2:  v = s->regen / 30.0f; break;
+        case 3:  v = bt_core_stat_read(s, 2) / 20.0f; break;
         case 4:  v = s->px / BT_ARENA_W; break;
         case 5:  v = s->py / BT_ARENA_H; break;
         case 6:  v = s->iframe > 0.0f ? 1.0f : 0.0f; break;
         case 7:  v = (float)s->phase; break;
-        case 8:  v = s->materials * 0.01f; break;
-        case 9:  v = (float)s->level * 0.05f; break;
+        case 8:  v = s->materials / 100.0f; break;
+        case 9:  v = (float)s->level / 20.0f; break;
         default: v = s->xp / (float)(s->xp_need > 0 ? s->xp_need : 1); break;
         }
         o[k] = v;
@@ -519,7 +521,7 @@ BT_HD void btgo_observe_warp(BT_DEVICE BtState* s, BT_DEVICE float* o,
             if (bt_fabsf(ef->value) > bt_fabsf(mag)) { mag = ef->value; dom = ef->stat; }
         }
         o[b + 2] = (float)dom / 10.0f;
-        o[b + 3] = bt_clampf(mag * 0.1f, -1.0f, 1.0f);
+        o[b + 3] = bt_clampf(mag / 10.0f, -1.0f, 1.0f);
     }
 
     // --- level-up offers (27..34), 4 x 2 -------------------------------------
@@ -541,7 +543,7 @@ BT_HD void btgo_observe_warp(BT_DEVICE BtState* s, BT_DEVICE float* o,
         float v = (s->phase == 2 && real_offer) ? bt_upgrade_offer_value(s, raw) : raw;
         int b = BT_OBS_PLAYER + BT_OBS_ITEMS + 2 * i;
         o[b + 0] = (float)st / 12.0f;
-        o[b + 1] = bt_clampf(v * 0.1f, -1.0f, 1.0f);
+        o[b + 1] = bt_clampf(v / 10.0f, -1.0f, 1.0f);
     }
 
     // --- enemies (35..64) ----------------------------------------------------
@@ -553,10 +555,13 @@ BT_HD void btgo_observe_warp(BT_DEVICE BtState* s, BT_DEVICE float* o,
         int b = BT_OBS_PLAYER + BT_OBS_ITEMS + BT_OBS_UPGRADES + BT_OBS_ENEMIES + k;
         if (k == 0)      o[b] = (float)s->wave / (float)BT_WAVES;
         else if (k == 1) {
-            float observed_time = s->time_left;   /* mirrors the CPU writer */
-            if (observed_time < 0.0f) observed_time = 0.0f;
-            o[b] = s->wave_duration > 0.0f ? observed_time / s->wave_duration : 0.0f;
-        } else           o[b] = (float)scr->n * BT_ENEMY_COUNT_SCALE;
+            bt_clock_t observed_time = s->time_left;   /* mirrors the CPU writer */
+            if (observed_time < (bt_clock_t)0.0f) observed_time = (bt_clock_t)0.0f;
+            /* float32 quotient, matching the CPU writer and the engine (see the
+             * raw-dump fit there: float32 100/100 ticks, double-then-narrow 61/100). */
+            o[b] = s->wave_duration > 0.0f
+                 ? ((float)observed_time / (float)s->wave_duration) : 0.0f;
+        } else           o[b] = (float)scr->n / 100.0f;
     }
 
     // --- projectiles (68..76) + consumable (77..78) -------------------------

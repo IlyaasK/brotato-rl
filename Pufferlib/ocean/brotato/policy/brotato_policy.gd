@@ -187,6 +187,14 @@ func load_artifact(path: String) -> int:
 	continuous = bool(layout.get("continuous", false))
 	_state = PoolRealArray()
 	_state.resize(l * h)
+	# PoolRealArray.resize() does not initialise the elements it grows on this
+	# engine build (the same Linux quirk rl_obs.observe documents), so a policy
+	# returned by load_artifact() would otherwise start its recurrence from
+	# whatever the allocation carried -- a different value for every run.  Zero
+	# it here as well as in reset(), so a caller that forgets the documented
+	# episode-start reset() still gets a defined state.
+	for i in range(l * h):
+		_state[i] = 0.0
 	metadata = {
 		"format": doc.get("format", ""),
 		"format_version": doc.get("format_version", 0),

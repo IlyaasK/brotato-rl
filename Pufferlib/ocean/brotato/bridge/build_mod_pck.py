@@ -46,6 +46,7 @@ import selectors
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -152,14 +153,19 @@ def check_scripts(pack: Path, timeout: float = 180.0) -> tuple[bool, str]:
         "--main-pack", str(pack), "--fixed-fps", "60", "--audio-driver", "Dummy",
         "--enable-mods", "--no-window",
     ]
+    tmp_home = tempfile.TemporaryDirectory(prefix="brotato_pck_chk_")
     env = dict(os.environ)
+    env["HOME"] = tmp_home.name
+    env["XDG_DATA_HOME"] = os.path.join(tmp_home.name, ".local", "share")
+    env["XDG_CONFIG_HOME"] = os.path.join(tmp_home.name, ".config")
+    env["XDG_CACHE_HOME"] = os.path.join(tmp_home.name, ".cache")
     # A couple of ticks is enough to load the mod and write a row; the bridge then
     # exits by itself.  No trace file is written outside BORATO_RL_TRACE.
     env["BROTATO_RL"] = "1"
     env["BROTATO_RL_MAX_TICKS"] = "2"
     env["BROTATO_RL_TRACE"] = "/dev/null"
-    env["BROTATO_RL_META"] = "/dev/null.meta.json"
-    env["BROTATO_RL_SUMMARY"] = "/dev/null.summary.json"
+    env["BROTATO_RL_META"] = os.path.join(tmp_home.name, "chk.meta.json")
+    env["BROTATO_RL_SUMMARY"] = os.path.join(tmp_home.name, "chk.summary.json")
     # Bounded wait: the engine is reaped as soon as the mod is up (a couple of
     # ticks) or a load error appears, so the common cases cost a few seconds.  A
     # pack whose mod never loads (e.g. the retail pack) is cut off at the timeout

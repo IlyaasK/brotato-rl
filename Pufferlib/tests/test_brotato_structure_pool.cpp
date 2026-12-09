@@ -380,13 +380,28 @@ int main(void) {
              * pending garden keeps emitting fruit (garden.gd:9-10). */
             BtState* g = new_world(&B, 908u);
             int gp = bt_spawn_summon_row(g, (unsigned short)rg, 0.0f, 0.0f, 1, 0.0f, 0.0f, 0.0f);
-            check(g->pet_timer[gp] == 0.0f, "a fresh garden starts ready");
+            /* A fresh garden's `_cooldown` is 0 (ready), but the shot it starts is
+             * the shoot ANIMATION: the core arms pet_timer with the measured
+             * BT_GARDEN_SHOOT_DELAY (the animation's method frame calls shoot(),
+             * the fruit's draws) and waits BT_GARDEN_ANIM_TAIL before rolling the
+             * next cooldown (turret.gd:110-121,155-157). */
+            check(g->pet_timer[gp] == BT_GARDEN_SHOOT_DELAY,
+                  "a fresh garden starts its shoot animation, not an immediate shot");
             bt_struct_pool_release(g, gp, 1);   /* pending, but a Garden still emits */
             for (int i = 0; i < BT_MAX_CONS; i++) g->conalive[i] = 0;
-            bt_structure_spawning_tick(g);
+            /* The fruit belongs to the shoot animation's method frame, so nothing
+             * lands while the 13-frame wait runs, and it is out by the time the
+             * wait is over (the exact frame, born + 13, is asserted in
+             * test_brotato_core's cadence block; the manual tick here may consume
+             * its last decrement on the frame after the constant). */
+            for (int t = 1; t <= 12; t++) bt_structure_spawning_tick(g);
+            int early = 0;
+            for (int i = 0; i < BT_MAX_CONS; i++) if (g->conalive[i]) early++;
+            check(early == 0, "no fruit while the shoot animation runs");
+            for (int t = 13; t <= 20; t++) bt_structure_spawning_tick(g);
             int fruits = 0;
             for (int i = 0; i < BT_MAX_CONS; i++) if (g->conalive[i]) fruits++;
-            check(fruits == 1, "a pending garden still emits its fruit");
+            check(fruits == 1, "a pending garden still emits its fruit (after the shoot animation)");
         }
     }
 

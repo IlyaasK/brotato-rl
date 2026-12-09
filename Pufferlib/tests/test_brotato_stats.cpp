@@ -329,6 +329,13 @@ int main(void) {
         bt_core_init(&A, 912u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
         check_near(bt_iframes(&A, 10.0f, 30.0f), 0.4f, 1e-6f, "wave 1: the old 0.4 s cap");
         check_near(bt_iframes(&A, 1.0f, 100.0f), 0.2f, 1e-6f, "wave 1: the old 0.2 s floor");
+        /* Timer::is_stopped uses time_left <= 0, not the timeout's < 0.
+         * Retail seed 2 loses 1 of 10 HP at tick 285: obs[6] is 1 through
+         * tick 299 and 0 at 300. This window is exactly 16 float32 deltas. */
+        check_near(bt_iframe_frames(bt_iframes(&A, 1.0f, 10.0f)), 15.0f, 0.0f,
+                   "a timer at exactly zero is already stopped in the observation");
+        check_near(bt_iframe_frames(bt_iframes(&A, 1.0f, 100.0f)), 11.0f, 0.0f,
+                   "the non-integral minimum window keeps its observed running interval");
         A.wave = 21;
         check_near(bt_iframes(&A, 10.0f, 30.0f), 0.4f, 1e-6f,
                    "endless_factor 0.04 still divides by max(1, .)");

@@ -1,60 +1,104 @@
 # brotato-rl
 
-A reinforcement-learning environment for **Brotato** (Danger 5, Demon, endless mode) built on PufferLib 5.0. The simulator is a C reimplementation of the game, checked against the real game frame by frame and running on CUDA.
+A high-throughput C/CUDA reinforcement-learning environment, custom entity-recurrent policy architecture, and real-game evaluation bridge for **Brotato** (**Demon · Danger 5 · Endless Mode**), built on [PufferLib 5.0](https://github.com/PufferAI/PufferLib).
 
-## What's here
+**Live interactive browser demo (WebAssembly + 100B policy):** **[ilya.as/brotato](https://ilya.as/brotato)**
 
-- `Pufferlib/ocean/brotato/`: the environment.
-  - **Shared core:** `brotato_core.h` plus the `brotato_*.h` headers, compiled for CPU and CUDA (`brotato.cu`).
-  - **Contract:** 203-float observation, 31 discrete actions, per-phase action mask.
-  - **Shop actions:** buy weapons, items, pets and structures; reroll; lock and ban offers; recycle; combine; level-ups; crates.
-- `Pufferlib/ocean/brotato/bridge/`: a Godot mod (`rlbridge-headlessrl`) that runs the real game headless, records traces, plays an exported policy (`eval_game.py`), and replays traces through the simulator (`replay_cpu.py`).
-- `Pufferlib/ocean/brotato/policy/`: checkpoint → JSON exporter and the in-game GDScript policy.
-- `Pufferlib/tests/*brotato*`: about 74 test programs, plus the strict CPU-vs-CUDA parity test `test_brotato_cuda.cu`.
-- `Pufferlib/config/brotato_demon_endless.ini`: the training config.
-- `Pufferlib/migration/HANDOFF.md`: detailed engineering log, open gaps, and how each fix was found.
-- `docs/`: the original research and design notes.
+---
 
-Game files (the `.pck` files, the decompiled scripts and the Steam data) are **not** included. You need your own copy of Brotato.
+## Results (100B Timesteps · Single RTX 5070)
 
-## Status (hackathon snapshot)
+Trained end-to-end from scratch on a single NVIDIA RTX 5070 (12 GB VRAM) at **3.7M env steps/s** (`7.4M` physics frames/s at `K=2` action repeat across `4,096` GPU-resident environments) using Muon + AdamW, consumed-head PPO masking, and `L=2` MinGRU BPTT (`horizon = 128`).
 
-- **Parity:** three recorded Demon runs (3,600 / 3,600 / 2,799 frames) match the real game frame for frame up to ticks 1977 / 1551 / 1854. Every recorded action matches. The remaining differences are named in `HANDOFF.md`.
-- **CUDA:** bit-exact with the CPU on every state field.
-- **Training speed:** about **1.8M env steps/s** on an RTX 5070 (4,096 environments).
-- **Training result:** a 1B-step policy reaches about wave 3 on average in the simulator, buys weapons, items and pets, and fills 6 weapon slots. In the real game it still dies in wave 1, so transfer isn't solved yet.
+| Evaluation Environment | Mean Wave | Danger-5 Win Rate (`W20+`) | Wave 11 Elite Clear | Peak Wave | Peak Kills |
+|---|---|---|---|---|---|
+| **`brotato_fast` C/CUDA Simulator** (64 episodes) | **35.08** | **84.4%** | **96.9%** | **Wave 52** | **22,600+** |
+| **Unmodified Retail Godot 3.7 Game** (8 fixed seeds, headless bridge) | **22.63** | **50.0%** (`4/8` wins; `6/8` reach W20) | **100.0%** (`8/8`) | **Wave 35** | **12,722** |
 
-## The real-game eval mod (`rlbridge-headlessrl`)
+Zero-shot inside the real retail Godot 3.7 binary, the policy autonomously executes the **Durandian Demon Endless** strategy:
+1. **1-HP Ghost Scepter Farming (Waves 1–9):** Spends Max HP down to `1 HP` in early shops to stack 6 Ghost Scepters and Economy/Harvesting items (`Crown`, `Bag`, `Piggy Bank`, `Hunting Trophy`, `Garden`, `Dangerous Bunny`, `Recycling Machine`), farming `+30` to `+80` permanent Max HP per wave while dodging bullet hell at 1 HP.
+2. **Item-Pool Thinning & Fish Hook Cursing:** Uses `Ban` tokens on low-value items to concentrate the Tier III/IV shop pool and `Lock`s high-leverage items (`Padding`, `Tardigrade`, `Giant Belt`, `Spicy Sauce`, `Anvil`, `Pearl`) so `Fish Hook` curses them before purchase.
+3. **Endless Transition (Waves 20–35+):** Converts banked Materials (`50% Gold -> +1 Max HP per 13 Gold` + `Padding`), combines into high-tier ranged AoE (`Potato Thrower`, `Obliterator`, `Nuclear Launcher`, `Sniper Gun`, `Ghost Scepter IV`), and kites dual Wave-20 Bosses and Wave-30+ Endless Elite hordes behind `Tardigrade` hit-nullification charges.
 
-A Godot 3 mod that turns the real Brotato into an RL environment for evaluating policies and recording parity traces. Source: [`Pufferlib/ocean/brotato/bridge/mod/res/mods-unpacked/rlbridge-headlessrl/`](Pufferlib/ocean/brotato/bridge/mod/res/mods-unpacked/rlbridge-headlessrl/).
+---
 
-| File | Role |
-|---|---|
-| `mod_main.gd` | Boots a seeded run (character, weapon, danger, endless, start wave) and drives every physics frame: combat, shop, level-up and crate phases |
-| `rl_obs.gd` | Builds the same 203-float observation as the simulator from live game state |
-| `rl_inject.gd` / `rl_progress.gd` | Apply the 31 actions through the game's own input and shop/level-up UI handlers, and check that each one took effect |
-| `rl_policy.gd` + `policy/brotato_policy.gd` | Run an exported policy in GDScript (MinGRU forward, phase action mask, argmax or seeded sampling) |
-| `rl_trace.gd` | Writes a per-frame JSONL trace (observation, action, applied flag, state fields) plus meta and summary |
-| `rl_cfg.gd` / `rl_run.gd` / `rl_env.gd` | Configuration from environment variables, run setup, and turning off cosmetic RNG (particles, sound pitch) so runs repeat exactly |
+## Repository Layout
 
-Tooling in `Pufferlib/ocean/brotato/bridge/`:
-- `build_mod_pck.py`: patches the mod into a copy of your own `Brotato.pck`; the retail pack is never modified.
-- `run_game.sh`: headless launcher with a watchdog, an isolated profile and validation of the trace.
-- `eval_game.py`: runs N seeds in the real game and in the simulator and prints the comparison ([`EVAL.md`](Pufferlib/ocean/brotato/bridge/EVAL.md)).
-- `replay_cpu.py`: replays a real-game trace's actions through the C core and reports the first differing field.
+Game files (`.pck` packs, sprites, fonts, audio, decompiled GDScript, and Steam data) are **not** included in this repository. You need your own retail copy of Brotato (and the Abyssal Terrors DLC for real-game evaluation).
 
-```sh
-python3 Pufferlib/ocean/brotato/policy/export_policy.py --checkpoint <ckpt.bin> --output policy.json --hidden 256 --layers 2 --actions 31
-python3 Pufferlib/ocean/brotato/bridge/eval_game.py --policy policy.json --action-source policy --endless --seeds 1,2,3
-```
-Needs Godot 3.7-dev1 (commit `0a9011743`), GDRE Tools, and your own copy of Brotato and its DLC.
+- **`Pufferlib/ocean/brotato_fast/`** — **3.7M SPS GPU Training Engine, Custom Policy, & WebAssembly Demo**
+  - `brotato_fast_state.h` / `brotato_fast_core.h`: Compact `~5 KB` state (`BtFastState`) and CPU reference core implementing all `247` items, `77` weapons, `66` enemy/elite/boss types, Demon Max-HP currency, retail wave gold-drop decay, `Lock`/`Ban`/`Curse`/`Combine` shop mechanics, domain randomization (`dr=1`), and Endless archetype curriculum (`W1` + `W12–W150`).
+  - `brotato_fast_gpu.cuh` / `brotato_fast.cu`: Structure-of-Arrays (`BtfSoa`) CUDA backend captured inside 4 CUDA-graph kernels (`interwave`, `combat`, `weapon_proj`, `observe`) with deterministic `2×` BF16 bitwise reproducibility and zero `compute-sanitizer` errors.
+  - `brotato_fast_net.cu` / `brotato_fast_net_cpu.h` / `brotato_fast_policy.cu`: **612.5K-parameter** custom network:
+    - **Observation (`224` floats):** `56` ego/wave/economy scalars + `4 × 10` shop/level-up/crate offer tokens + `6 × 6` equipped weapon tokens + `96` (`4 × 3 × 8`) ego-centric polar threat/projectile/loot radar + `16` key item counters.
+    - **Encoder:** Shared `D=32` Item/Weapon/Stat embedding lookup + **Count-Aware DeepSets `[Max || ScaledSum]`** (`max` + `1/sqrt(N)` sum pooling over owned items & weapons) + dedicated Shop/Weapon/Radar towers → `256`-dim LayerNorm representation.
+    - **Core:** `2`-layer, `256`-hidden **MinGRU** parallel-scan recurrent state across waves and shops.
+    - **Decoder:** `6`-head factored action space `ACT_SIZES = {18, 4, 4, 4, 4, 6}` (`18` phase-masked verbs + bilinear **Pointer-Network** target heads for `Buy`, `Lock`, `Ban`, `Level-Up`, and `Combine/Recycle`) with consumed-head PPO gradient masking, interwave-only `verb_eps` exploration, and a **Decoupled 2-Layer GELU Value Critic**.
+  - `brotato_fast_web.cpp` / `web_shell.html` / `web_build.sh`: Standalone 60 FPS Raylib 5.5 + Emscripten WebAssembly app powering [ilya.as/brotato](https://ilya.as/brotato) (falls back cleanly to vector shapes when built without extracted retail art).
+- **`Pufferlib/ocean/brotato/`** — **Bit-Exact C/CUDA Parity Oracle**
+  - Frame-by-frame C/CUDA reimplementation of Brotato's GDScript & Godot 3 physics/RNG (`brotato_core.h` + `brotato_*.h`), verified by `74+` unit & trace-replay tests (`Pufferlib/tests/*brotato*`) and documented in [`Pufferlib/migration/HANDOFF.md`](Pufferlib/migration/HANDOFF.md).
+- **`Pufferlib/ocean/brotato/bridge/`** — **Real-Game Godot 3.7 Evaluation Mod (`rlbridge-headlessrl`)**
+  - Runs the unmodified retail game headlessly, constructs live `203`-float (`brotato`) or `224`-float (`brotato_fast`) observations + `40`-logit factored masks, injects all combat and shop/ban/lock/combine actions through the game's own handlers, and logs per-frame JSONL traces (`eval_game.py`, `replay_cpu.py`, `build_mod_pck.py`).
+- **`Pufferlib/ocean/brotato/policy/`** — **Checkpoint Exporter & Native GDNative Inference**
+  - `export_policy.py`: Exports PufferLib `.bin` checkpoints (`--fast-v46` / `--fast-v47` or legacy `--actions 31`) to JSON with SHA-256 weight verification.
+  - `gdnative_policy.cpp` & `brotato_policy.gd`: In-process C++ GDNative (`libbtpolicy.so`) and GDScript policy runners for real-game evaluation at `20×` real-time speed.
+- **`Pufferlib/config/brotato_fast.ini`** — Full `100B`-step training configuration.
+- **`docs/`** — Original research survey, architecture design, fidelity contract, and roadmap notes.
 
-## Build and train
+---
+
+## Quickstart
+
+### 1. Build & Train `brotato_fast` (CUDA)
 
 ```sh
 cd Pufferlib
-./build.sh brotato --cu                         # CUDA trainer -> ./puffer
-cp config/brotato_demon_endless.ini config/brotato.ini
-./puffer train --headless --vec.total_agents=4096 --train.horizon=128 --train.minibatch_size=32768
-BROTATO_TEST_NO_CUDA=1 tests/run_brotato_tests.sh   # CPU test suite
+./build.sh brotato_fast --cu                      # Builds CUDA trainer -> ./puffer
+./puffer train --base.config=config/brotato_fast.ini --base.run-id=demon_endless --headless
+```
+
+### 2. Export Policy & Evaluate in Real Retail Brotato (Godot 3.7)
+
+Requires Godot `3.7-dev` (commit `0a9011743`) and your own retail `Brotato.pck` patched via `build_mod_pck.py`:
+
+```sh
+cd Pufferlib
+
+# 1. Build the fast C++ GDNative policy library for Godot 3
+g++ -O3 -shared -fPIC -std=c++17 \
+    -Iocean/brotato_fast ocean/brotato/policy/gdnative_policy.cpp \
+    -o ocean/brotato/policy/libbtpolicy.so
+
+# 2. Export a trained checkpoint (.bin -> .json)
+python3 ocean/brotato/policy/export_policy.py \
+    --checkpoint checkpoints/brotato_fast/demon_endless/<ckpt>.bin \
+    --output build/demon_policy.json \
+    --fast-v47
+
+# 3. Run 8 seeded Danger-5 Endless games inside real Godot 3.7
+python3 ocean/brotato/bridge/eval_game.py \
+    --policy build/demon_policy.json \
+    --action-source policy \
+    --character character_demon \
+    --weapon weapon_ghost_scepter \
+    --danger 5 --endless \
+    --seeds 1,2,3,4,5,6,7,8
+```
+
+### 3. Build the Interactive WebAssembly Demo
+
+Requires Emscripten (`emcc`). Without proprietary game art, the demo compiles out-of-the-box and renders clean vector shapes; if extracted retail sprites and `policy_v46.bin` are staged in `Pufferlib/build/brotato_web_assets/`, `web_build.sh` packs them automatically:
+
+```sh
+cd Pufferlib
+./ocean/brotato_fast/web_build.sh
+python3 -m http.server 8080 -d build/web/brotato_fast
+```
+
+### 4. Bit-Exact Oracle & Test Suite (`ocean/brotato`)
+
+```sh
+cd Pufferlib
+./build.sh brotato --cu
+BROTATO_TEST_NO_CUDA=1 tests/run_brotato_tests.sh
 ```

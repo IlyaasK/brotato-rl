@@ -271,9 +271,9 @@
 	},
 	"known_failures": [
 		{
-			"item": "Original-game versus shared-core enemy position/RNG divergence",
+			"item": "Remaining 203-observation retail Demon replay divergences",
 			"owner": "shared simulation",
-			"impact": "The scripted, non-invulnerable 161-observation Bull trace contact161_normal and CPU replay match through tick 187 at atol=rtol=1e-5; the first difference is tick 188 obs[36], 1.1698e-5. Both first lose health at tick 278 and first heal at tick 308 after contact and regeneration corrections; the first health mismatch is tick 329. All 480 actions match; full simulation transfer parity is unproven. Enemy hurtbox and charmed-contact timing have not been independently validated."
+			"impact": "After scheduler, pooled-body, force-target, hurtbox-clock and neutral-observation fixes, unchanged retail seeds 1/2/3 first differ at ticks 1058 obs[35], 602 obs[36], and 682 obs[37]. All 5656/4019/1105 recorded actions match, atol=rtol=1e-5 unchanged. Seed 2 has accumulated wall-contact position drift; seed 3 damages a different overlapping enemy with a one-hit projectile. These remain failures, not full-game parity. A separate paired game-only run establishes retail nondeterminism at tick 1119; that does not explain or waive earlier simulator mismatches."
 		},
 		{
 			"item": "Full trained-policy episodes have not been validated through every game phase",
@@ -313,14 +313,47 @@
 		"shop_buy": "phase-1 row with action 0..3, action_applied = 1 and a gold change, driven through ShopItemsContainer.on_shop_item_buy_button_pressed; failed attempts keep the game's own reason"
 	},
 	"runtime_validation": {
+		"retail_repeatability": {
+			"setting": "retail hurt ordering preserved (order_hurts=false)",
+			"result": "Two game-only seed-1 runs consumed the same 1320 action IDs and matched observations exactly through tick 1118, then diverged at tick 1119 including which enemy died.",
+			"patched_pack_sha256": "9ac958ef6ac73baeffd948395ffee2ba07d3d9f9fd0285bad4b834fd3e7d24f1",
+			"launcher_sha256": "daa3958398a5716619d72daba21ed81462501f74643dc569ad4ae7565cf86f62",
+			"actions_sha256": "e9b4502baf87ca500f70413b480610e06bd9afc9e354a31228601ec7446963e1",
+			"evidence": "~/brotato_eval/parity_closure/repro_a and repro_b",
+			"source": "Area2DSW monitored overlap keys compare RID; core/rid.h:70-71 compares RID_Data pointers."
+		},
+		"retail_scheduler_replay": {
+			"rows_by_seed": [
+				5656,
+				4019,
+				1105
+			],
+			"first_divergence_by_seed": [
+				1173,
+				854,
+				682
+			],
+			"action_mismatches_by_seed": [
+				0,
+				0,
+				0
+			],
+			"atol": 1e-05,
+			"rtol": 1e-05,
+			"full_game_parity": false,
+			"victim_order": "Seed 3 tick 682 is a capture-convention difference, not a core defect: the core implements ascending victim instance id, which is exactly the bridge's BROTATO_RL_ORDER_HURTS=1 rule. Re-captured with that flag, 4/4 runs across two packs agree with the core at tick 682 with max |delta| 9.01e-06 and zero fields over tolerance, while the ORDER_HURTS=0 reference kills a different enemy. Two identical ORDER_HURTS=0 runs disagree at the same row (423 rows differ), so the vanilla order is a non-reproducible allocator sample. Artifacts: ~/nv_tmp/order_hurts_seed3/.",
+			"deferred_shot": "weapon.gd:192-195 defers every shot (call_deferred), so the frame-wide FIFO flush runs the hurt handler's two draws before the shot's four. The core now fires deferred shots in that same flush phase (BtState.wrng_pend plus bt_ranged_flush), which corrected seed 2's cooldown draw (tick 792: 51.2522 to 49.1098, matching retail) and moved its next shot from 859 to the retail 857; seed 2's first divergence then moved from tick 810 to 854. Melee has the same deferral in source but still draws its cooldown inline (brotato_weapon_melee.h:897).",
+			"wall_contact_roles": "BodyPair2DSW A/B roles are measured, not assumed: the pinned engine reports A_mode=0 (STATIC) A_type=4 (rectangle) B_mode=3 (CHARACTER) B_type=3 (circle) for a wall contact, and the engine is bit-invariant to how the wall body's shape centre is decomposed (origin 0 with shape offsets, or the retail body at (-64,-64) with child offsets, both x=2023.14880371). The shared core now uses those roles, which reproduces that position bit-exactly in 8-frame wall cases; the previous (lower body index first) roles gave 2023.14892578, one float ULP later. Seed 2's first divergence moved from tick 602 to 810; seeds 1 and 3 are unchanged.",
+			"evidence": "~/brotato_eval/parity_closure/final_scheduler_seed{1,2,3} (superseded by ~/nv_tmp/parity_check.py runs against the current core)"
+		},
 		"shop_observation": "The 161-value live Bull smoke produced 1500 complete rows; a scripted purchase spent the observed 17 gold and cleared the purchased offer. Native shop observation checks covered affordability, eligibility, purchase delay, and Demon currency. The 161-input policy has not yet been trained or evaluated.",
-		"native_behavior": "All 33 native behavior executables passed after the weapon and typed-shop integration.",
+		"native_behavior": "Current full CPU runner: 75 total, 67 passed, 0 failed, 8 skipped, including the new test_brotato_physics_wall (19 checks), the contact-timing multi-victim case (24), the melee deferred-swing regression (182) and the ranged deferred-shot regression (168). Evidence: ~/nv_tmp/final_suite2.",
 		"python_contracts": "299 tests passed and 5 were skipped with recovered campaign/DLC sources and the pinned Godot engine.",
 		"cpu_throughput": "Per-profile, 800000 environment steps in 5.67 s for Bull, 5.41 s for Knight and 5.55 s for Demon; two zones, identical-seed and invariant checks passed. sizeof(BtState)=6731680 bytes. This includes paired checking, not isolated stepping.",
 		"physics_throughput": "Fixed 100-body, 8-iteration solver workload: 20000 steps in 0.651320 seconds, 30707 physics steps/s, 6804000 contact-pair steps.",
 		"end_to_end_training": "CPU-environment/Metal-trainer Bull run completed 2097152 steps in 59.07 seconds, nonfinite=0 in the reported epochs. Across 32 bounded evaluation episodes the trained checkpoint scored 166.09375 versus 170.53125 for the baseline. An extended 16777216-step checkpoint scored 169.0625 over 32 episodes; its 1500-row original-game run used policy actions with no incomplete observations, selected one upgrade and bought one item, then failed 179 shop actions on an empty slot without leaving. Improved performance and a Danger-5 clear remain unproven.",
 		"metal_status": "Apple M1 Pro, current 161-observation build: reset, partial dispatch and 256-step determinism passed; the Bull trajectory covered 5886 steps. Knight/hatchet combat parity fails at step 200: wpn_melee_rot differs by 2.38e-7.",
-		"cuda_status": "Device closure syntax probe passed; execution and throughput require an NVIDIA host/toolkit.",
+		"cuda_status": "Retail scheduler cutover: strict normal-backend CPU/CUDA parity passed on RTX 5070 (sm_120). Demon campaign/endless profiles each cover 20000 steps x 32 envs; observations/rewards/terminals match every step, with sampled full-state comparisons. Reset, masks, shops, upgrades, determinism and four 8-million-input math probes passed. Short-wave kernel benchmark: 2609857 env-steps/s at 1536 envs; not PPO throughput or a sustained deep-crowd benchmark. Evidence: ~/nv_tmp/final_cuda2/log/test_brotato_cuda.log (final code: kernel bit-exact with the host core over every compared field, locked-loot-pool bit-exact, trajectory digest host==device 0xb6f28e2f07e4a8b7). Simulator/retail-game parity remains unproven.",
 		"linux_original_game": {
 			"trace": "480-row Bull/Danger 5/seed 1 scripted episode produced on Linux x86_64 (the macOS rl_trace.contact161_normal settings): 161 floats per row, obs_complete=1 on all 480 rows, 0 incomplete rows, first enemy tick 123, 389 recorded movement applications with 0 verification mismatches, engine exit status 0, CHECK OK",
 			"shop_smoke": "with BROTATO_RL_INSTANT_WAVES=1 the run walks waves 1..20 and shops; it exposed an observer defect (see known_failures: uninitialised PoolRealArray enemy slots produced NaN obs and invalid JSON) which is now fixed",
@@ -332,7 +365,12 @@
 			"traces_v3_161": "Demon/Danger 5/Ghost Scepter scripted runs produced on Linux with the 161-float contract (before AuditObsAction's v4 198-float landing): rl_trace.demon_s1.jsonl (2535 rows), demon_s2 (2549), demon_s3 (3980 rows, waves 1..8, first enemy tick 123, 0 incomplete rows), demon_endless (5519 rows, endless from wave 20, invulnerable). They validate against the v3 state_contract (obs width 161) only; the contract file has since moved to 198, so parse_trace --check now rejects them as a width mismatch.",
 			"wave_seconds_knob": "BROTATO_WAVE_SECONDS -> BROTATO_RL_WAVE_SECONDS -> DebugService.custom_wave_duration (main.gd:163-164) overrides every wave's duration, so a bounded run reaches shops and level-ups while enemies still spawn. instant_waves (1 s waves) ends a wave before the spawner fires, so it yields zero enemies - observed with Demon.",
 			"endless": "BROTATO_ENDLESS=1 sets ProgressData.settings.endless_mode_toggled and RunData.is_endless_run after RunData.reset() (the game's own endless_button.gd:8 copies the setting into the run flag; reset() clears it at run_data.gd:489, and run_data.gd:1766 then keeps is_last_wave false past wave 20). BROTATO_RL_WAVE=20 starts at wave 20."
-		}
+		},
+		"ulp_fixes": "Three 1-ULP defects were root-caused and fixed, each verified at its own tick against the full-precision retail diagnostics (not the 6-decimal trace text): (1) the circle supports now use the NORMALIZED SAT axis as the engine does (collision_solver_2d_sat.cpp:326/343) while the MARGIN stays on the raw axis (:334/:351) - seed 1 tick 1091 went from 7 ULP off to 0/10 enemies off, and moving the margin onto the normalized axis was a 0.16 px regression that pinned the player at the wall (replays 844/439/426) until it was put back; (2) decaying_bonus_speed is a binary64 accumulator stepped by 60*(double)(float32)1/60*5 = 5.0000002607703 (GDScript Variants are binary64) instead of an exact 5.0f in a float32 field - seed 3 tick 293 went from 1 ULP off to 0/4 off and the tick-293 command velocity now narrows to the retail float32 exactly; (3) the esup comparison now uses the real decayed speed. Seed 2's tick-539 1 ULP is NOT the narrowphase: the pinned engine, given the exact retail geometry, reports the same 1-ULP-off closest point and the same tilted normal our core does, so that residual is downstream of the contact data.",
+		"headline_metric_unchanged": "The three tolerance crossings (atol=rtol=1e-5) are still 1173 / 854 / 682: the fixes remove the differences they target, but a long tail of other differences reaches the tolerance first. Seed 1's remaining divergence is a cascade - retail and the core match to the last bit through tick 1199, then retail's player is blocked one frame earlier and the 5.382 px gap (1.35 frames of walking) follows from the 4.4e-5 px enemy difference at tick 1173. Seed 3's first full-precision difference is now tick 135.",
+		"coverage": "Seven further captures (Knight+knife, Knight+sword, boss wave 20 with predator+invoker at max_hp 30713, shop with 0/1/4 purchases, weaponless Bull) all exit 0 and all diverge far earlier than the Demon endless traces: ticks 172-519, and NOT at ULP scale - obs[82] (weapon slot 0 remaining cooldown) reads 1.0 in the game against 0.0 in the core, i.e. a systematic weapon-CLOCK difference in the campaign profiles that is not explained by the deferred-shot, melee, decay or contact work. Traces under ~/nv_tmp/coverage*/; details in migration/HANDOFF.md.",
+		"melee_deferral": "weapon.gd:192-195 defers every weapon, so the melee swing's draws belong in the same frame flush; landed as bt_melee_begin_swing + bt_melee_flush_slot and ONE slot-ordered flush pass in bt_core_step (a slot holds one weapon, so per-slot ranged-then-melee is just ascending slot order, which is what retail's tree-order walk plus its call_deferred FIFO produce). Seed 1 carries a MIXED loadout (melee slots 0,1,3; ranged 2,4,5 - decoded from obs[79+8i]/[79+8i+2]), so a two-pass order would diverge there. Regression: two identical states, one with a queued contact, give wpn_cd[0] 45.6530876 vs 44.9748764 with the fix and identical values with it reverted.",
+		"policy_transfer": "END-TO-END DEMONSTRATION, not a performance claim. Rebuilt the CUDA trainer against the current BtState, trained 19,922,944 steps (Demon / danger 5 / endless defaults, config/brotato.ini), exported the checkpoint to the bridge artifact (obs=203 hidden=256 layers=2 actions=31, source sha256 2b290512...), and ran that artifact in the RETAIL game via eval_game.py --action-source policy. Result, seed 1: game waves=1 won=n death=1 materials=38 kills=9 ticks=833 (wall 48.3 s, 608/745 in-wave movement applications landed, all 137 failed comparisons game-inhibited by player.gd:808-810); simulator with the same weights: waves=1 materials=38 kills=9. The two sides agree on the episode outcome and on materials and kills exactly. Artifacts: ~/nv_tmp/policy_demon/{ckpt,policy.json,game/run_pol_1/rl_out/rl_trace.pol_1.jsonl}. This proves the train->export->game path works and that a trained policy plays the real game; it is a 19.9M-step policy, not a tuned one, and the sim/game tick counts differ because the game side is sampled per physics frame with a cleanup window."
 	},
 	"next_steps": [
 		"resolve measured enemy position/RNG divergence without changing the original-game oracle",

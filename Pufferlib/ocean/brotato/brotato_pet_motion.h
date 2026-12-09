@@ -487,61 +487,60 @@ BT_HD static void bt_pet_lootworm(BT_DEVICE BtState* s, int p, BT_CONST_PTR(BtPe
     }
 }
 
-/* Gold attract/pickup for every live lootworm. Runs once per frame after the
- * player's own magnet/pickup pass, which skips every gold a pet has claimed. */
-BT_HD static void bt_pet_gold(BT_DEVICE BtState* s) {
+/* Gold attract/pickup for every live lootworm: the pet's TWO flushed Area2D
+ * callbacks (lootworm.gd:59-65 the ItemAttractArea claim, :71-83 the
+ * ItemPickUpArea eat) plus the player's own magnet-area steal of a pet's gold
+ * (player.gd:1026-1030, which fires in the same flush). These run at the
+ * returned-snapshot query boundary, after this walk's item movement.
+ * The item/player poses are current; pet_hx/pet_hy retain the Node/Area pose
+ * tested by the physics step, one integration behind pet_x/pet_y.
+ * Handler order: player's steal, pet's unclaimed-gold claim, then its eat. */
+BT_HD static void bt_pet_gold_query(BT_DEVICE BtState* s, int player_live) {
     int ai = bt_pet_ai_index(BT_ITEMEFF_LOOTWORM);
-    float pax = s->px, pay = s->py + BT_ATTRACT_Y;
+    if (ai < 0) return;
+    BT_CONST_PTR(BtPetAI) A = &BT_PET_AI[ai];
     for (int m = 0; m < (int)s->mat_used; m++) {
-        if (!s->matalive[m]) { s->mat_by[m] = 0; s->mat_attr[m] = 0; continue; }
-        int pet_owned = s->mat_attr[m] == 2;
-        if (pet_owned) {
-            int q = (int)s->mat_by[m] - 1;
-            if (q < 0 || q >= s->pet_n || !s->pet_alive[q] ||
-                    s->pet_opcode[q] != BT_ITEMEFF_LOOTWORM) {
-                s->mat_by[m] = 0; s->mat_attr[m] = 0;
-                s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
-            } else {
-                /* The core skips pet-owned items: advance their Item physics
-                 * exactly once here, including the initial push-back/idle arc. */
-                (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m],
-                    &s->mat_attr[m], 0, s->pet_x[q], s->pet_y[q], BT_DT);
-                s->matspd[m] = s->mat_arc[m][BT_LOOT_ARC_SPEED];
-            }
-        }
-        if (ai < 0 || s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;
-        BT_CONST_PTR(BtPetAI) A = &BT_PET_AI[ai];
-        float pdx = pax - s->matx[m], pdy = pay - s->maty[m];
-        float pd2 = pdx * pdx + pdy * pdy;
+        if (!s->matalive[m]) continue;
+        if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;   /* not monitorable yet */
         float player_radius = bt_scalar_attract_radius(s);
         for (int p = 0; p < s->pet_n; p++) {
             if (!s->pet_alive[p] || s->pet_opcode[p] != BT_ITEMEFF_LOOTWORM) continue;
-            float ax = s->pet_x[p] + A->zone_x[BT_PET_Z_ATTRACT];
-            float ay = s->pet_y[p] + A->zone_y[BT_PET_Z_ATTRACT];
-            float dx = ax - s->matx[m], dy = ay - s->maty[m];
-            float d2 = dx * dx + dy * dy;
+            float ax = s->pet_hx[p] + A->zone_x[BT_PET_Z_ATTRACT];
+            float ay = s->pet_hy[p] + A->zone_y[BT_PET_Z_ATTRACT];
             float ar = A->zone_r[BT_PET_Z_ATTRACT];
-            if (s->mat_attr[m] == 2 && s->mat_by[m] == p + 1 &&
-                    pd2 < d2 && pd2 <= player_radius * player_radius) {
-                s->mat_by[m] = 0; s->mat_attr[m] = 1; s->mat_home[m] = 1;
-                break;
+            if (player_live && s->mat_attr[m] == 2 && s->mat_by[m] == (unsigned char)(p + 1)) {
+                /* player.gd:1026-1030: the player steals when it is closer to the
+                 * gold than the pet AND its own magnet area covers it.  The two
+                 * compared distances are NODE positions (a point comparison, not
+                 * an area); the area gate is the flushed circle/box overlap. */
+                float pdx = s->px - s->matx[m], pdy = s->py - s->maty[m];
+                float pd2 = pdx * pdx + pdy * pdy;
+                float adx = ax - s->matx[m], ady = ay - s->maty[m];
+                if (pd2 < adx * adx + ady * ady &&
+                    bt_loot_player_attract_overlap(s->px, s->py, player_radius,
+                                                   s->matx[m], s->maty[m], s->mat_rot[m])) {
+                    s->mat_by[m] = 0; s->mat_attr[m] = 1; s->mat_home[m] = 1;
+                    break;
+                }
             }
-            /* lootworm.gd:59-65 _on_ItemAttractArea_area_entered: the pet only
-             * claims a gold whose `attracted_by == null` -- it NEVER takes one
-             * the player (mat_attr 1) or an evil_mob (mat_mob >= 0) already
-             * attracts (only the player steals, player.gd:1026-1030, modelled
-             * above).  The gold must also be monitorable (Item.monitorable, an
-             * Area2D only sees monitorable peers) and inside the pet's own
-             * ItemAttractArea. */
-            if (s->mat_attr[m] == 0 && s->mat_mob[m] < 0 && ar > 0.0f && d2 <= ar * ar) {
+            /* lootworm.gd:59-65: the pet claims a gold whose attracted_by is
+             * still null -- never one the player (1) or an evil_mob already
+             * attracts.  lootworm.tscn's ItemAttractArea is CircleShape2D default
+             * r 10 at scale (10,10) -> r 100 around the pet root. */
+            if (s->mat_attr[m] == 0 && s->mat_mob[m] < 0 && ar > 0.0f &&
+                bt_loot_circle_item_overlap(ax, ay, ar, s->matx[m], s->maty[m], s->mat_rot[m])) {
                 s->mat_by[m] = (unsigned char)(p + 1);
                 s->mat_attr[m] = 2;
             }
-            if (s->mat_attr[m] != 2 || s->mat_by[m] != p + 1) continue;
-            float qx = s->pet_x[p] + A->zone_x[BT_PET_Z_PICKUP] - s->matx[m];
-            float qy = s->pet_y[p] + A->zone_y[BT_PET_Z_PICKUP] - s->maty[m];
+            if (s->mat_attr[m] != 2 || s->mat_by[m] != (unsigned char)(p + 1)) continue;
+            /* lootworm.gd:71-83: the eat -- ItemPickUpArea is CircleShape2D default
+             * r 10 at scale (3,3) -> r 30 at (0,-10), against the rotated box. */
             float qr = A->zone_r[BT_PET_Z_PICKUP];
-            if (!(qr > 0.0f) || qx * qx + qy * qy > qr * qr) continue;
+            if (!(qr > 0.0f)) continue;
+            if (!bt_loot_circle_item_overlap(s->pet_hx[p] + A->zone_x[BT_PET_Z_PICKUP],
+                                             s->pet_hy[p] + A->zone_y[BT_PET_Z_PICKUP], qr,
+                                             s->matx[m], s->maty[m], s->mat_rot[m]))
+                continue;
             int value = (int)s->matval[m];
             if (bt_chance(s, s->pet_double[p])) value *= 2;
             value = bt_scalar_gold_pickup(s, value);
@@ -552,6 +551,30 @@ BT_HD static void bt_pet_gold(BT_DEVICE BtState* s) {
             s->mat_by[m] = 0; s->mat_attr[m] = 0;
             break;
         }
+    }
+}
+
+/* The item.gd movement for gold the core's material pass skips: a pet-owned
+ * gold, plus the release of one whose pet owner is gone (item.gd:62-66 clears a
+ * dead attractor and stops).  Runs in the pet phase, after the frame's flushed
+ * callbacks, exactly like the source's _physics_process walk. */
+BT_HD static void bt_pet_gold_step(BT_DEVICE BtState* s) {
+    for (int m = 0; m < (int)s->mat_used; m++) {
+        if (!s->matalive[m]) continue;
+        if (s->mat_attr[m] != 2) continue;
+        int q = (int)s->mat_by[m] - 1;
+        if (q < 0 || q >= s->pet_n || !s->pet_alive[q] ||
+                s->pet_opcode[q] != BT_ITEMEFF_LOOTWORM) {
+            s->mat_by[m] = 0; s->mat_attr[m] = 0;
+            s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
+            continue;
+        }
+        /* A gold the player stole is no longer pet-owned (mat_attr 1, mat_by 0):
+         * the core's own material pass moves it toward the player in the SAME
+         * frame, because this phase runs after that pass. */
+        (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m],
+                                &s->mat_attr[m], 0, s->pet_x[q], s->pet_y[q], BT_DT);
+        s->matspd[m] = s->mat_arc[m][BT_LOOT_ARC_SPEED];
     }
 }
 
@@ -660,6 +683,12 @@ BT_HD static void bt_pet_world_init(BT_DEVICE BtState* s) {
 /* --- the per-frame step --------------------------------------------------- */
 
 BT_HD static void bt_step_pet_motion(BT_DEVICE BtState* s) {
+    /* 0. hold the pet Node/Area2D pose the NEXT frame's item-callback pass must
+     * read: a pet is a MODE_CHARACTER body, so its Areas see the transform the
+     * body step at the end of THIS phase integrates only on the next frame's
+     * flush_queries -- the pose this phase starts from (state.h:838-853). */
+    for (int p = 0; p < s->pet_n; p++) { s->pet_hx[p] = s->pet_x[p]; s->pet_hy[p] = s->pet_y[p]; }
+
     /* 1. slot sweep: drop the state of dead slots, build newly-live ones. */
     for (int p = 0; p < s->pet_n; p++) {
         if (!s->pet_alive[p]) {
@@ -686,7 +715,7 @@ BT_HD static void bt_step_pet_motion(BT_DEVICE BtState* s) {
         BT_PET_WORLD(s)->bodies[BT_PET_BODY_BASE + p].active = 0;
 
     /* 2. gold (lootworm attract/pickup), after the player's own magnet pass. */
-    bt_pet_gold(s);
+    bt_pet_gold_step(s);
 
     /* 3. per-pet zones + motion. */
     s->zone_hp_regen_bonus = 0.0f;

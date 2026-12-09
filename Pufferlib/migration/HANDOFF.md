@@ -67,6 +67,7 @@ The original Mac executables are not bundled. A pinned Linux Godot 3.7-dev1 (`0a
 	  MANIFEST HYGIENE (blocking `build_mod_pck.py verify`/the pack build's check): after concurrent mod landings several payload hashes are stale -- rl_cfg.gd and rl_policy.gd were refreshed by this ticket, at least one more is still stale; owners must refresh theirs (`--refresh-hashes`) or every verified build refuses.
 
 - **Localized (NOT fixed): v5_demon_s1's tick-1977 spawn position is a GDScript GLOBAL-RANDOM draw deficit.** Faithful rng-diag re-run (recipe above) of the v5 s1 config to 1990 ticks, per-row `rng_math_draws_step` vs the core's per-tick counter (probe7-style state diff): the game draws **+12 at tick 1913, +3 at 1914, +6 at 1973, +11 at 1987** where the core draws 0 -- 15 words of drift by the 1977 spawn, whose position then differs (obs[35]/obs[36]). The return address resolves to `GDScriptFunctions::call` (modules/gdscript/gdscript_functions.cpp:440) = a SCRIPT calling the global random builtins (`randf`/`rand_range`/`randi`); the sibling address `Array::shuffle` (core/array.cpp:347) is the spawner shuffle the core already models (its 3-draw bursts every 3 frames match). An initial hypothesis (MusicManager playlist `shuffled_tracks.shuffle()`) was implemented, measured INEFFECTIVE (the fixed-mod recapture still shows the same 12 draws) and reverted byte-exactly (`mod_main.gd` sha256 45fd07092bc3a6e5... = the manifest value). Next: name the GDScript caller -- the rngdiag build now has a working call-site hook (patched modules/gdscript/gdscript_functions.cpp: every script `randf`/`randi`/`rand_range` logs `<physics_frame> <builtin> |<file>:<line>:<fn> ... |levels=N main=<> caller=<>` into $BROTATO_DIAG_RAND; the patched engine is ~/tools/godot-src-rngdiag/bin/godot.x11.opt.tools.64, rebuild = ~/tools/sconsenv/bin/scons -j3 platform=x11 target=release_debug tools=yes, ~15 s). Measured with it: the four deficit frames are script-level `rand_range` calls -- 4 at engine frame 1914, 1 at 1915, 2 at 1974, 3 at 1988 (= 12/3/6/9 words, matching the per-row deficits 12/3/6/11) -- and the instrumented engine reproduces the capture bit-for-bit (0 differing rows over 1990). The GDScript STACK is still empty (`levels=0`) with main==caller and the stack size forced to 1024 in the diag branch (patched gdscript.cpp init + null-debugger guards + diag thread-guard relaxation in gdscript.h), so the remaining suspect is that these calls do not run through GDScriptLanguage::enter_function (e.g. a yield/signal resume or a builtin entered from C++) -- next: expose _debug_call_stack_pos/_debug_max_call_stack in the hook, or set `debug/settings/gdscript/max_call_stack` through an override.cfg next to the pack. ELIMINATED by measurement: pets/structures/trees (the capture has 0 pet_nodes/living_trees at 1900-1974) and the SoundManager playback pitch (singletons/sound_manager_parent.gd:45 draws it in _process, i.e. only on the queue pop, which audio_rng=0 already suppresses -- the core's model is right); artifacts: `~/brotato_run/rl_out/rl_trace.diagv5mus2.jsonl` (1990 rows, bit-identical to the old capture), `/home/ilyaas/wsreplay/{core_draws_s1_1990.txt,sites_v5mus2.txt,verify_music_fix.py}`.
+	  LANDED (owner: PriceFreeze): **weapon-granted summon effects join the player's effect aggregation.** `bt_register_summon` was split into `bt_register_summon_row(row, mod)` + the item loop, and `bt_weapon_register_summons(wid, mod)` now registers a weapon's own `BT_WEAPONS[wid].fx_first/fx_count` rows from `bt_weapon_insert` (run_data.gd:905-915 add_weapon -> apply_item_effects folds WeaponData.effects exactly like an item's). Producer: `weapon_pruner_1..4` carry `items/all/garden/garden_effect_1.tres` (a TurretEffect spawning `entities/structures/turret/garden/garden.tscn`), i.e. the GARDEN the StructureTimer spawns -- the core owned none because only items were scanned. Also fixed the crash that exposed: `bt_spawn_summon_row` indexed `BT_ITEMS[E->item]` for the body geometry, and a weapon row carries `item == BT_ITEM_NONE` (0xFFFF) -> OOB read/SIGSEGV on the garden's second spawn (v5 s1 tick 1974); it now falls back to the row's own scene. Measured: **s2 divergence 1546 -> 1551, match41 455 -> 520**, v5 s1 replay no longer crashes (still 1977), s3 1854 / norm 296 / endless 359 / deepstart 63 unchanged. REMAINING (named): the core now draws the garden but ONE FRAME LATE -- its per-second gates use `cur_time = tick_in_wave / 60` (`tick_in_wave % 60 == 0`), while the game's StructureTimer/TickTimer are IDLE-phase Timers whose first timeout lands one frame earlier: with the transition tick at `tick_in_wave == 0` and the game's elapsed int crossing at that same row, the faithful form is `(tick_in_wave + 1) / 60` (core draws at 1914/1975 where the game draws at 1913/1974 = +12/-12 in the per-row counter diff). That is the next, small, source-grounded fix.
 
 	  UPDATE (VM hook): the caller is now NAMED. This revision's `GDScriptLanguage::enter_function` is never reached (measured enter=0 max=1024 pos=0), so the patched VM dispatch hook `BROTATO_DIAG_RAND_VM` (modules/gdscript/gdscript_function.cpp, OPCODE_CALL_BUILT_IN) is what works; it reproduces the capture exactly. s1 config: engine frame 1914 = 2x `zone_service.gd:125 get_rand_pos_in_area` + 2x `zone_service.gd:105 get_rand_pos` (one GROUP's position pair + one unit position pair = the 12 words); frame 1915 = `entity_birth.gd:47 start` (birth rotation -- the core ALREADY draws it in `bt_pop_to_birth`, so that +3 is a one-frame drain offset, not a missing draw); frame 1974 = 2x `get_rand_pos_in_area`; frame 1988 = `main.gd:1456/1457 on_structure_wanted_to_spawn_fruit` (dist + destination = 3 rand_range). The game's wave-7 group-position draws land at frames 1914 (x2) and 1916 (x4) while the core's step 1913 (= frame 1914) draws 0 -> the remaining gap is the group FIRE identity/timing. Next: dump the core's per-frame group fires for wave 7 (probe2-style) and diff against that frame table; then fix the core's spawn path for that group, regression, replays, sweep, land.
 	  GROUP IDENTIFICATION (wave 7, frame 1914): the fired group's signature is exact -- its base position comes from `ZoneService.get_rand_pos(area/2 + d)` (`zone_service.gd:105`) and its unit position from `get_rand_pos_in_area` (`zone_service.gd:125`), i.e. a group with `area != -1`, `spawn_edge_of_map = false` and a spawn_timing <= 1 s. ELIMINATED against the source corpus: zone-0 wave-7's five groups (timings 1/10/30, areas -1/200), the base all-waves (rows 117-119: timings 10/25/10), the DLC all-zones group (row 126 = `dlcs/dlc_1/zones/abyss/000_in_all_zones/group_1.tres`: timing 25, area -1), Bait's item group (row 300 = `zones/common/bait/group_bait.tres`: timing 2, area -1 -- and the item-extra table has no other entry), every horde group (zone-0 rows 120-124: timings 1/8/15/30/25, only row 120 has timing 1 and it is area -1/edge true), and the elite group (`zones/common/elite/group_elite.tres`: is_boss true -> `spawn_start_wave` fires it at the wave's FIRST group check, i.e. the wave start the core already models). So the remaining candidate is a group the core's live list lacks and that is NOT in any table above -- most likely an item extra group the run owned (the capture carries no item list: `rl_state.json` only stores the trace arrays). MISSING INPUT: the run's owned items/weapons at wave 7 (only the bridge can dump them, e.g. one line per owned item with its `extra_enemies_*` effect rows), or log the fired group's identity game-side by printing `p_state->self`'s script properties in the VM hook. With that, the core's live-group build for that group is a small, verifiable fix (regression + replays + sweep + land).
@@ -114,3 +115,935 @@ If OMP on the remote host supports session resume, try `omp --resume <path-to-mi
 3. Compact state without dropping game entities, altering arithmetic/RNG order or hiding allocations outside the reported footprint. Stop training on implementation capacity exhaustion.
 4. Measure integrated Demon environment SPS and end-to-end training SPS separately. Compile success, phase microbenchmarks and cheap-environment trainer ceilings are not that measurement.
 5. Train a new **198-input / 31-action Demon endless** policy after those gates, export it, and compare repeated seeded evaluation in simulator and the real game using `bridge/eval_game.py`. Report wave reached and failures without conflating invulnerability/bonus-HP stress results with policy performance.
+
+## Idle-phase StructureTimer tick (wave 7 garden frames) - landed
+- `bt_structure_timer`'s second boundary was one frame late against the real
+  game: main.tscn's StructureTimer is an autostart IDLE-phase Timer with
+  wait_time 1.0, so on the sim's step index the faithful boundary is
+  `(tick_in_wave + 2) % 60 == 0` with `cur_time = (tick_in_wave + 2) / 60`
+  (the plain `% 60` form is what a physics-phase count gives).
+- Evidence: the per-frame RNG counter diff of v5_demon_s1 (trace
+  `rl_trace.diagv5s1b.jsonl` vs the sim's own per-step counters) goes from
+  8 mismatching rows to **2**: the garden's StructureTimer spawn draws move from
+  core rows 1915/1916 onto the game's 1913/1914 (the game's 12-word
+  `get_rand_pos_in_area` + `get_rand_pos` pair), and rows 1917/1975/1977 line up.
+  The two leftovers are tick 1974 (a second structure/fruit spawn, 18 vs 4) and
+  tick 1987 (11 game draws, 0 sim) - the **garden's FRUIT spawns**
+  (`main.gd:1451-1462 on_structure_wanted_to_spawn_fruit`), still unmodelled;
+  they are the next piece.
+- Replays with `--audio-rng 0 --particles-rng 0`: v5 s1 first divergence moves
+  1977 -> **1974** (`obs[77]`), i.e. onto the unmodelled fruit frame; s2 1551,
+  s3 1854, norm_ref 296, match41 520, endless 359, deepstart 63 all unchanged
+  (no regressions), 0 action mismatches everywhere. `demon1b` eval1 cannot be
+  replayed ("replay needs every physics tick/action").
+- Tests: tests/test_brotato_core.cpp's structure fixtures were re-phased to the
+  idle-phase frames (queue on step 59, birth countdown from 60, structure alive
+  at 120, repeat spawn 780) and a new regression block asserts that owning the
+  Pruner registers a weapon-granted summon row (`BT_ITEM_EFF_ROWS[r0].item ==
+  BT_ITEM_NONE`), that the garden spawns on the idle-phase 1 s tick, and that its
+  body geometry comes from the row's own scene (the old `BT_ITEMS[BT_ITEM_NONE]`
+  lookup was an out-of-bounds read that SIGSEGV'd on the second spawn).
+- Full CPU sweep after the change: green - `total=74 pass=66 fail=0 build-fail=0
+  skip=8` (`BROTATO_TEST_NO_CUDA=1 tests/run_brotato_tests.sh`, log
+  `/home/ilyaas/wsreplay/sweep_idlephase.log`).
+
+## Garden fruit cadence (animation phases) - landed
+- Root cause of the last two counter rows: the core emitted the fruit's whole RNG
+  cycle on the frame the garden became a live pet, but the game's `shoot()` sits
+  behind `Turret.should_shoot()` -> the shoot ANIMATION: turret.gd:110-121 sets
+  `_is_shooting` and plays "shoot", the animation's method frame calls
+  `shoot()` (sound + `wanted_to_spawn_fruit`), and only
+  turret.gd:155-157 `animation_finished` rolls `_cooldown =
+  _get_next_cooldown()`.  Modelling it as two phases
+  (`BT_GARDEN_SHOOT_DELAY` = 13 frames measured on the oracle: pet alive at 1974,
+  fruit draws at 1987; `BT_GARDEN_ANIM_TAIL` = the 0.1 s/6 frame animation tail)
+  puts the fruit's 11 draws (sound 1 + tier pick 1 + dist 3 + destination 6) and
+  the roll's 3 draws on the game's frames.
+- The phase mark reuses `pet_lm_timer[]`, which only the BT_ITEMEFF_BOT_O_MINE
+  landmine tick visits; the readiness decision (`!(timer - BT_DT > 0)`) is
+  unchanged, so `bt_structure_spawning_scan_range`/`_scan` and therefore the GPU
+  backend (`brotato_gpu_itemsfx.cuh`, which calls `bt_structure_spawning_tick_cand`)
+  need no change.
+- Evidence: the per-frame RNG counter diff of v5_demon_s1 over all 1990 rows is
+  now **0 mismatching rows** (was 2).  Replays with `--audio-rng 0
+  --particles-rng 0`: v5 s1 first divergence 1974 -> **2064** (`obs[77]`); s2 1551,
+  s3 1854, norm_ref 296, match41 520, endless 359, deepstart 63 unchanged; 0
+  action mismatches.
+- Tests: new regression block asserts the first fruit lands exactly 13 frames
+  after the garden becomes a live pet (the old immediate-emission code fires it on
+  that frame) and that the drop is the tier-common fruit consumable -
+  tests/test_brotato_core.cpp, 697 checks, 0 failures.  Verified against the old
+  code by rebuilding with BT_GARDEN_SHOOT_DELAY = 0: the cadence check fails
+  ("the first fruit lands 13 frames after the garden").  The structure-pool
+  garden block was re-phased too: a fresh garden now starts its shoot animation
+  (pet_timer == BT_GARDEN_SHOOT_DELAY, not 0) and the manual tick asserts no
+  fruit during the animation plus one out afterwards -
+  tests/test_brotato_structure_pool.cpp, 56 checks, 0 failures.
+- Full CPU sweep after the fruit cadence: green - `total=74 pass=66 fail=0
+  build-fail=0 skip=8` (`BROTATO_TEST_NO_CUDA=1 tests/run_brotato_tests.sh`, log
+  `/home/ilyaas/wsreplay/sweep_fruit2.log`).
+
+## Demon-only training and sprite viewer correction
+
+- `config/brotato.ini` now selects Demon / Ghost Scepter / Danger 5 / endless,
+  4,096 environments, horizon 128, minibatch 32,768 and a 1B-step target.
+  The Demon endless config path links to this single configuration. Existing
+  guide shaping is retained: HP/Harvesting/Luck/items 0.5, pivot 1.0,
+  materials 0, matching reward/learner gamma 0.999. Invulnerability is off.
+- The previous `train_demon` 1B checkpoint and `demo_build` video were already
+  Demon-only. Bull/Knight remain supported simulation profiles, not a
+  character mixture in those training runs.
+- Renderer fix: neutral tree IDs and enemy-kind IDs are different domains.
+  The stationary zone-0 tree (`eneutral=1`, `ekind=1`) incorrectly selected
+  enemy sprite 1, Anglerfish. A separate neutral texture table fixes the art;
+  no AI or game mechanics changed. Weapon sprites now use simulated origins,
+  aiming, melee tween and ranged recoil rather than a static ring. Character
+  labels/appearance follow the live state. Enemy art is still single-frame
+  PNGs, not complete Godot animation clips.
+- Verification: 20,000 host simulation steps / 38 resets remained Demon-only
+  with guide shaping enabled. Current CPU suite: 66 pass, 0 fail, 0 build-fail,
+  8 skip (`/home/ilyaas/nv_tmp/demon_current_cpu_suite`). Optimized CUDA trainer
+  built; a 32,768-step GPU training smoke and its evaluation completed,
+  effective config confirmed Demon and matching gamma. Live Xvfb viewer and
+  60-second recording show trees and dynamic weapon transforms.
+- Isolated current-source trainer: `/home/ilyaas/train_demon_current/puffer`,
+  also copied to the working repo's `puffer`. Fresh training runner:
+  `/home/ilyaas/train_demon_current/run_1b.sh`; old checkpoints are untouched.
+  The initial corrected GIF (old Demon checkpoint) was delivered and checksum-
+  verified at `ilyaasmac:~/Downloads/brotato_demo_fixed.gif`.
+- Separate `--cpu` viewer build remains blocked by pre-existing C/C++ source
+  incompatibilities (`bt_core_init` default argument and malformed declaration
+  in `src/puffercpu.c:625`); the CUDA train/eval path above is exercised.
+- Separate visual-only wave-20 smoke recorded two moving bosses with health bars
+  over 12 seconds (`train_demon_current/viewer_boss_smoke/boss_smoke.mp4`).
+  That smoke used an isolated invulnerable config; training remains mortal.
+- Fresh `demon1b_current` run completed successfully: 999,817,216 steps
+  (1B target rounded to complete rollout batches), 1,907 epochs, about 20 minutes.
+  Final checkpoint is
+  `train_demon_current/runs/demon1b_current/ckpt/brotato/demon1b_current/0000000999817216.bin`.
+  Exported 203-input / 31-action policy: `train_demon_current/policy_export/policy.json`,
+  checkpoint SHA-256 `5430a11dfdbbb31477b8006647bddcbf0730f1af655ea572920de5cb62937f55`.
+  Final training-window wave reached was 3.233; the separate built-in evaluation
+  reported 1.647. These are simulator results, not a new real-game transfer test.
+- Re-recorded the freshly trained checkpoint with the corrected viewer:
+  `train_demon_current/videos/demon_current_sprites.mp4` (60 s) and
+  `train_demon_current/videos/brotato_demon1b_current.gif` (35 s). Inspected
+  the recording: Demon label, aiming weapons, combat through wave 3.
+  Delivery of this NEW GIF failed: SSH connections closed on two attempts;
+  Taildrop reported `ilyaasmac` offline and returned HTTP 502. The earlier
+  `brotato_demo_fixed.gif` delivery remains verified; no new-file delivery claimed.
+
+## Fresh trained-policy replay investigation
+
+- Earlier real-game policy scores are invalid performance evidence: the bridge
+  did not configure its sampler or reset the recurrent state. The zero xorshift
+  state always samples the first action with nonzero mass; uninitialised MinGRU
+  memory also produced startup values around 6.9e28 instead of the reference
+  13.286673 on identical observations. The bridge now configures the resolved
+  seed/mode and resets recurrence; the policy loader explicitly zeroes its state.
+  Old recordings remain useful for replaying their exact actions against the
+  simulator, not for judging the trained policy. Repaired captures are below.
+- Retail-order seed-1 replay exposed newborn targeting one frame too early.
+  A deferred enemy appears in the scene before its weapon Range entry is
+  delivered. Ranged selection now skips its birth hold tick. Pinned-engine probe:
+  birth at physics frame 3 has no Range entry; entry arrives at frame 4.
+  The new regression fails before the fix; ranged tests pass 162 checks after.
+  Exact-action replay moves the first difference from tick 135 (weapon clock)
+  to tick 139 (enemy-relative observation). This is not full trajectory parity.
+- A fresh 2,400-row scripted shop/structure capture replays with zero action
+  mismatches; its first remaining observation difference is tick 2064, obs[77]
+  (nearest consumable relative Y). Artifacts: `brotato_eval/demon1b_current_parity/`
+  `run_eval1/rl_out/rl_trace.script_shops.jsonl` and `replay_shops/`.
+- Birth holds now store full `int` episode ticks with sentinel -1. The previous
+  16-bit field/comparison repeated the birth hold every 65,536 ticks and treated
+  the no-hold sentinel as a birth at tick 65,535. Both boundary checks failed
+  before the correction and pass after it.
+- Player tangent-wall motion now uses the script-level `RigidBody2D::_test_motion`
+  verdict (`server_collided && collision_safe_fraction < 1`), not the raw server
+  flag. The old gate applied the tangent displacement twice. The real-engine
+  oracle passes; nine body differential cases match; wall regression passes
+  41 checks. The native differential fixture uses the same corrected gate.
+  Old seed-1 replay moves from tick 163 (player position) to tick 194 (materials),
+  with zero action mismatches. The material pickup investigation is still open.
+- Focused RTX 5070 smoke passes five newborn-target/wall-verdict checks. This
+  does not replace the full CPU/CUDA state/trajectory comparison after all edits.
+- Repaired policy seed-2 runs under `brotato_eval/demon1b_xvfb_fix_seed2{,_resv}`
+  each record 1,800 frames: observations and sampled actions are byte-identical;
+  both startup policy values are 13.286673. The completed ordered seed-1 run in
+  `demon1b_harness_fixed` reaches wave 4, with 6,513 valid policy steps and
+  zero input-verification mismatches. Its current exact-action replay first
+  differs at tick 134, obs[50] (enemy-relative X); diagnostics reproduce its
+  first 300 observation/action rows exactly.
+- Concurrent evaluators previously reused display :414 because display numbers
+  depended only on the episode tag. One run ending killed the other's X server.
+  `eval_game.py` now reserves a free display under a process-held exclusive flock
+  for the entire launch, with run-root/PID/tag preferences. Mid-run failures are
+  not retried or relabelled successful. The rejected retail partial is retained.
+- A fresh isolated **retail hurt-order** seed-1 evaluation now completes:
+  `brotato_eval/demon1b_harness_fixed_retail_isolated/results.json`. Demon D5
+  endless, sampled actions, normal mortality, no grants: wave 4, death on wave 4,
+  5,982 recorded steps, 154 kills, 9 buys, 15 rerolls, 7 level-up choices.
+  No bridge/policy failure or shop stall. This is one measured seed, not proof
+  of simulator parity or a mean policy score.
+- The repaired bridge also fixes stale crate offers: a hidden crate container
+  retained item data, so the observer kept selecting the crate action clause
+  during level-ups. Seed 2 repeated rejected crate actions until the watchdog.
+  Crate observation now uses the action handler's visible-container predicate.
+  Actual seed-2 verification crossed the old tick-4879 lock: one crate taken,
+  seven level-ups selected, zero crate refusals, longest level-up phase seven
+  frames; run completed on wave 4. No artificial progression timeout was added.
+  A watchdog/no-summary run is now a failed, unscored capture (`n/a`), excluded
+  from means rather than reported as a warning with an invented wave-zero score.
+- Latest three-seed real-game evaluation uses the repaired sampler, recurrence
+  and crate observer, and **retail hurt order** (`order_hurts=false` verified in
+  all metadata): `brotato_eval/demon1b_real_validated/results.json`.
+  Seeds 1/2/3 reach waves 4/3/1 and die there after 5,656/4,019/1,105 frames,
+  with 134/82/13 kills and 11/7/0 purchases. All three complete successfully:
+  no shop stall, policy failure or bridge failure. Mean wave reached is 2.67,
+  not a win or a trajectory-parity claim. Sorted-hurt runs and old uninitialised
+  policy runs must not be pooled into this result.
+- Retail hurt ordering is now the bridge/launcher default; sorted diagnostic
+  ordering requires explicit `BROTATO_RL_ORDER_HURTS=1`. A new 300-frame real-game
+  smoke with the variable unset completes and records `config.order_hurts=false`.
+
+### Integrated pickup and pooled-motion checkpoint
+
+- Item-area callbacks run at the returned-snapshot query boundary. The bridge
+  records AFTER that flush and BEFORE the next node walk, so running callbacks
+  at core-step entry delayed the observed pickup by one row. Geometry uses
+  updated player/item poses and lagged NPC Area poses. Tests use the rotated
+  16-half-extent item rectangle rather than its centre alone. Pet query poses
+  are initialized on creation and preserved during compaction.
+- Potential shaping snapshots its starting state before the stat refresh and
+  callback effects; the existing telescoping reward regression covers this.
+- Pooled enemies retain their final cached command velocity across reuse.
+  Death drift reads the Unit command member, not the contact solver's velocity.
+  Moving projectile damage ahead of the enemy AI walk was rejected: it regressed
+  the first death frame (retail seed 1, tick 133). Projectile handlers again drain
+  after the movement/AI walk, including standalone projectile-step callers.
+- Current exact-action replays (audio/particles RNG both 0), under
+  `~/brotato_eval/parity_integrated/`: `retail1_deferred` first differs at tick 134,
+  obs[50], reference 0.134323 versus 0.134338140. `old3_deferred` first differs at
+  tick 375, obs[60], reference 0.267580 versus 0.252733678. Its old pooled-spawn
+  mismatch rows 304/305/307/309 now match all observations at unchanged tolerances.
+  Both replays consume every recorded action with zero action mismatches.
+- Remaining birth-initialization RNG ordering is NOT fixed by moving damage to
+  frame entry: that changes gameplay before AI. Resolve the deferred birth/hurt
+  boundary without repeating that reorder. Tick 375 exposes a previously hidden
+  sixth-nearest enemy after another node's death animation ends; it is not proof
+  that the underlying difference starts on that row.
+- Full CPU regression run: 66 pass, 0 fail, 0 build-fail, 8 skip, in
+  `~/nv_tmp/deferred_pickup_integrated`. CUDA was excluded from that run.
+  The strict CUDA harness compile recipe now forwards pthread to the host
+  compiler (`-Xcompiler=-pthread`); bare `-pthread` was rejected by nvcc.
+- Focused follow-up regressions pass: non-combat/dead-player callbacks cannot
+  consume an overlapping gold, and corpse drift follows the cached Unit command
+  even when solver velocity differs (`~/nv_tmp/callback_owner_regressions`).
+- Both standalone pickup timing oracles pass on the pinned Godot engine:
+  moving player callback at frame 13, x=1106.5; moving NPC callback at frame 11,
+  Node x=67.500008. The NPC's detection pose is older than its callback-time
+  synchronized Node pose; comments were corrected to distinguish them.
+- Pre-final-loot-change normal-backend strict CUDA run PASSES:
+  `~/nv_tmp/deferred_pickup_cuda/log/test_brotato_cuda.log`. Demon campaign and
+  endless profiles each match 20,000 steps x 32 environments; the short-wave
+  Demon profile also exercises HP-currency shops and level-ups, with a separate
+  locked-loot-pool run. Observation/reward/terminal/mask and sampled full-state
+  comparisons are bit-exact, including reset and deterministic replay checks.
+  All four math probes match host libm over 8 million inputs each.
+- That CUDA run uses the normal one-thread-per-environment backend, NOT the
+  experimental cooperative scheduler. Its kernel-only benchmark reaches about
+  2.54M env-steps/s at 1,536 environments; this is not PPO training throughput or
+  a sustained deep-crowd measurement. Full-game simulator/retail parity remains
+  unproven despite CPU/CUDA agreement.
+- Read-only material diagnostics added to the existing enemy diagnostic file
+  (`materials`: transforms/rotation/scale/monitorable/idle/owner/speed/value).
+  A 300-row retail seed-2 exact-action rerun is byte-identical in observations
+  to the original capture; diagnostic data is at
+  `~/brotato_eval/parity_integrated/materials_seed2.jsonl`.
+- Two source-backed loot fixes: death effects originate at ehx/ehy (the Node
+  pose), not the integrated corpse ex/ey; newborns initialize both poses.
+  Gold/consumable homing reads the player's pre-movement pose because those
+  containers precede Entities in main.tscn. Actual gold rows 257-261 match that
+  target frame. These fixes do not alter the recorded game oracle.
+- Final retail seed-2 replay now moves from tick 262 (materials/XP) to tick 300
+  (obs[6], invulnerability timer lasts one extra row in sim), with zero action
+  mismatches: `parity_integrated/retail2_flush_snapshot`. Seeds 1 and 3 still first
+  differ at ticks 134 (obs[50]) and 245 (obs[35]); final outputs are
+  `retail1_snapshot` and `retail3_snapshot`.
+- Cooperative GPU combat remains UNSAFE/test-only: whole-step serial/armed
+  digest first differs at tick 36, env 2, in
+  `~/nv_tmp/deferred_pickup_gpu_combat/log/test_brotato_gpu_combat.log`.
+  Standalone projectile/enemy-projectile/contact phases pass; that does not
+  excuse whole-step divergence. A queued bounce must resolve before deriving
+  cooperative projectile movement hints; the host equivalence probe with that
+  ordering passes 120 snapshots with zero mismatches.
+- Invulnerability observation boundary: `Timer::is_stopped()` reads
+  `time_left <= 0`, whereas Timer's timeout signal fires at `< 0`
+  (pinned engine timer.cpp:54,136-141). The core incorrectly counted the exact
+  zero state as running. `bt_iframe_frames` now stops counting at zero.
+  The regression fails before (16 versus 15 running rows) and passes after;
+  the minimum-duration non-integral interval stays 11 rows.
+- Retail seed 2 now matches through tick 484; first mismatch is tick 485,
+  obs[60] (enemy-relative position), reference 0.598315 versus 0.598417997.
+  All 4,019 recorded actions still match. Output:
+  `~/brotato_eval/parity_integrated/retail2_iframe_zero/`.
+  This supersedes the tick-300 result above; full-game parity is NOT claimed.
+- Final timer-corrected CPU regression run is green: 66 pass, 0 fail,
+  0 build-fail, 8 skipped, at `~/nv_tmp/iframe_zero_final_cpu`.
+  Core has 711 checks; stats has 118, including the failing-before exact-zero
+  timer regression. Godot pickup oracles and exact-action replays provide
+  runtime proof beyond these regression suites.
+- Timer-fix non-regression replays: retail seed 1 still first differs at tick
+  134, obs[50] (0.134323 versus 0.134338140); retail seed 3 still at tick 245,
+  obs[35] (0.003068 versus 0.00412106514). Each consumes every recorded action
+  with zero action mismatches; outputs `retail1_iframe_zero` and
+  `retail3_iframe_zero` under the same integrated replay directory.
+- Post-timer-change CUDA runtime smoke passes on sm_120: the actual device
+  `bt_iframes` -> `bt_iframe_frames` path produces 15 running rows for 1/10 HP,
+  11 for the minimum-duration window, and 0 for a zero duration. Compiled with
+  nvcc `--fmad=false -Xcompiler=-ffp-contract=off`. Throwaway probe removed.
+- Pickup-snapshot normal CUDA parity run PASSES:
+  `~/nv_tmp/pickup_snapshot_cuda/log/test_brotato_cuda.log`.
+  Demon campaign/endless each match 20,000 steps x 32 environments; shortened
+  waves exercise shops and level-ups, with a locked-pool profile as well.
+  Observation/reward/terminal/mask and sampled full-state comparisons are exact;
+  independent determinism runs and all four 8-million-input math probes pass.
+  This full CUDA build preceded the final one-line exact-zero timer fix;
+  the post-fix device runtime boundary smoke is the separate proof above.
+- Next unresolved retail replay differences: seed 1 tick 134 (birth/hurt RNG
+  ordering), seed 2 tick 485 (enemy-relative position), seed 3 tick 245
+  (enemy-relative position). Do not widen tolerances, reorder all damage ahead
+  of AI, or claim CPU/CUDA agreement establishes simulator/game parity.
+
+### Retail-preserving scheduler cutover and reproducibility boundary
+
+- User chose **preserve retail and fix mechanics**, not a sorted diagnostic
+  oracle or replay-time injection of recorded callback ordering.
+- Two unchanged game-only seed-1 runs consumed the same 1,320 action IDs with
+  identical settings. Observations are exactly equal through tick 1118, then
+  differ at tick 1119, including the enemy damaged. Artifacts:
+  `~/brotato_eval/parity_closure/repro_{a,b}/`.
+  Patched pack SHA-256:
+  `9ac958ef6ac73baeffd948395ffee2ba07d3d9f9fd0285bad4b834fd3e7d24f1`;
+  launcher SHA-256:
+  `daa3958398a5716619d72daba21ed81462501f74643dc569ad4ae7565cf86f62`;
+  action-file SHA-256:
+  `e9b4502baf87ca500f70413b480610e06bd9afc9e354a31228601ec7446963e1`.
+  Both metadata fingerprints are
+  `e9ca2c9e15c00976bd188c25017b469326db1fbee5405d2c12800c153b4ca6e7`.
+- Source ordering dependency: `Area2DSW::call_queries` walks monitored-overlap
+  maps in RID order (`area_2d_sw.cpp:201-235`, `area_2d_sw.h:70-79`), and
+  `RID::operator<` compares allocator pointers (`core/rid.h:70-71`).
+  Seed/actions alone therefore do not specify every retail callback ordering.
+  Do not change the game oracle or accept simulator mismatches on this basis.
+- Landed mechanics:
+  - Main node walk -> deferred projectile hits -> births -> pool returns ->
+    deferred weapon shoots -> physics integration, matching
+    `main.cpp:2389-2408`. Reused corpses no longer collide for an extra step;
+    newborn init RNG follows hit/death RNG in the measured source order.
+  - Births attached during a process-group walk are not visited by its copied
+    node list (`scene_tree.cpp:1162-1167`); countdown and deferred activation
+    preserve that boundary, without the old same-walk decrement.
+  - WaveManager evaluates only at integer `time_left` transitions. Its first-time
+    groups precede its separate repeat list, in repeat-registration order.
+  - Enemy force callbacks now apply the existing zone-clamp/target-arrival
+    equations (`unit/unit.gd:164-212`), without random target refresh.
+  - Observed `Timer.is_stopped` and actual Hurtbox re-enable have separate
+    countdowns: exact-zero observation does not enable a collision one frame early.
+  - Trees are excluded from enemy observations, the parallel observation
+    writer, and trace `enemies`/`enemy_nodes` fields; dying Enemy nodes remain.
+  - Regenerated `tests/brotato_state_fields.inc` covers the added runtime state.
+- CPU gate: **66 passed, 0 failed, 0 build failures, 8 skipped** at
+  `~/nv_tmp/retail_scheduler_cpu_final/`. New cases cover group queue order and
+  integer-clock gating, target arrival without overshoot, exact-zero Hurtbox
+  collision gating, and live/dying neutral observation exclusion. The charge
+  clock fixtures retain actual movement until their lock, rather than arriving
+  at their movement target before testing the lock transition.
+- Exact-action retail replays, unchanged `atol=rtol=1e-5`:
+
+  | Seed | Rows | Previous first difference | Current first difference | Action mismatches |
+  |---|---:|---:|---|---:|
+  | 1 | 5656 | 134 | 1058, obs[35] | 0 |
+  | 2 | 4019 | 485 | 602, obs[36] | 0 |
+  | 3 | 1105 | 245 | 682, obs[37] | 0 |
+
+  Outputs: `~/brotato_eval/parity_closure/final_scheduler_seed{1,2,3}/`.
+  These are still **DIVERGED**, not full-parity results.
+- Remaining diagnoses: seed 1 has an enemy-contact position difference after
+  arrival snapping; seed 2 accumulates wall-contact float drift (a raw one-ULP
+  position difference is already visible at tick 134; observation tolerance is
+  first exceeded at 602); seed 3 damages a different one-hit-projectile victim
+  when multiple enemies overlap. Allocator-dependent callback ordering is a
+  source-backed candidate for that victim choice, not a proven explanation for
+  every remaining difference. The separate tick-1119 game/game split does not
+  waive any of these earlier failures.
+- No training was started during this cutover. Rebuild the trainer before a new
+  run because `BtState` gained scheduling fields. The 203-input/31-action policy
+  format is unchanged, but old checkpoints were trained on earlier dynamics;
+  neither their files nor the existing trainer executable were replaced.
+- Final normal-backend CUDA check passed on RTX 5070 (`sm_120`) after ALL of the
+  contact-role, contact-set and deferred-shot changes:
+  `~/nv_tmp/final_cuda/log/test_brotato_cuda.log`. Demon campaign and endless
+  profiles each cover 20,000 steps x 32 environments, with exact
+  observations/rewards/terminals every step and sampled full-state comparisons.
+  Reset, action masks, shops, upgrades, determinism and all four 8-million-input
+  math probes passed. Host and device trajectory digests agree
+  (`0x8ca96cab47f0fe66`, 8 envs x 1500 steps) and the locked-loot-pool run is
+  bit-exact field by field against the host. Short-wave kernel benchmark:
+  2,411,787 env-steps/s at 1,536 environments; this is neither PPO nor sustained
+  deep-crowd throughput. Earlier logs: `~/nv_tmp/wall_roles_cuda/`,
+  `~/nv_tmp/retail_scheduler_cuda/`. This closes CPU/CUDA verification for the
+  cutover, not simulator/game parity.
+- Full C++/python suite on the final code: 75 total, 67 passed, 0 failed,
+  8 skipped (`~/nv_tmp/final_suite/`).
+
+### Measured contact-pair roles (wall contacts)
+
+- The contact frame is not symmetric in floating point: `BodyPair2DSW::setup`
+  stores `offset_B`, `ga = local_A` and `gb = local_B + offset_B` in A's frame,
+  and the impulse order follows A/B. Roles therefore have to be *measured*, not
+  assumed from body index order.
+- Instrumented the pinned engine source (`servers/physics_2d/body_pair_2d_sw.cpp`,
+  dormant unless `GODOT_PAIR_LOG` is set) and built it to
+  `~/nv_tmp/godot-pairlog`. A wall contact reports
+  `A_mode=0 A_type=4 B_mode=3 B_type=3`: A is the STATIC wall rectangle, B the
+  CHARACTER circle. `~/tools/bin/godot-3.7-dev1` itself is unchanged.
+- The engine is bit-invariant to how the wall's shape centre is decomposed:
+  body at origin with child offsets, or the retail `MyTileMapLimits` body at
+  (-64,-64) with children placed by `global_position`, both converge to
+  `x=2023.14880371`. The core now uses the retail decomposition (body origin,
+  shape offset) *and* the measured roles, and reproduces that value bit-exactly;
+  the previous lower-index-first roles gave `2023.14892578`, exactly one float
+  ULP later, which is what accumulated into seed 2's earlier drift.
+- Effect on the unchanged recordings: seed 2 first divergence moved from tick
+  602 to tick 810 (obs[82], a spawn-count/health field). Seeds 1 (1058, obs[35])
+  and 3 (682, obs[37]) are unchanged. Still not parity.
+- Reproduce: `g++ -std=c++17 -O2 -Wno-narrowing -ffp-contract=off -I. -Iocean/brotato
+  ~/nv_tmp/parity_run.cpp -o ~/nv_tmp/parity_run -lm` then
+  `~/nv_tmp/parity_check.py`; the isolated case is `~/nv_tmp/parity_close_wall.cpp`
+  against `~/nv_tmp/parity_close_wall.gd`.
+- Engine oracle source is now instrumented; rebuild it with
+  `~/tools/sconsenv/bin/scons platform=x11 target=release_debug tools=yes -j24`.
+  `scons` is not on PATH and is not installed system-wide.
+
+### Player-contact set: every reported pair gets its own aftermath
+
+- Root cause of seed 1's tick-1058 divergence: the core kept only ONE queued
+  contact (`BtState.epend`, the lowest slot) and applied the enemy-side
+  aftermath only for it, inside `if (taken > 0.0f)`. Retail defers one handler
+  per reported pair (`area_2d_sw.cpp:213-243` delivers `area_entered` per
+  monitored pair; `unit.gd:610-611` defers each), and the damage guard sits
+  INSIDE the handler (`player.gd:425/535`), so an enemy whose hit the
+  invincibility timer turned away still reaches `hitbox.hit_something`
+  (`unit.gd:608`) and therefore `enemy.gd:321-322`'s decaying slow plus the
+  pursuer reset (`pursuer.gd:94-99`).
+- Measured consequence: at tick 1057 two baby_aliens overlap the player's
+  Hurtbox. Retail applied the −10 `decaying_bonus_speed` to BOTH, so the second
+  enemy's next command was 124 px/s instead of 134; the equal-mass enemy↔enemy
+  pair solve then transferred +4.92 px/s on the contact normal to the first
+  enemy, which is exactly the measured (0.064209, 0.051024) px single-frame
+  difference. The core's single-slot rule gave the first enemy +10 px/s too
+  much. Independent evidence: the player took exactly one damage event
+  (hp 0.9 -> 0.8, max 10), the diagnostics' decay history for the partner is
+  −115, −120, −115, −110, and there is no weapon-hit event anywhere near those
+  ticks, so the −10 has no other producer.
+- Fix: `BtState.e_contact[BT_MAX]` records every reported pair
+  (`bt_player_contact_phase`); `bt_player_contact_apply` still damages only the
+  lowest slot but runs the slow and the pursuer reset for every recorded one.
+  The GPU probe mirrors it one byte per slot (no shared-word races).
+- Effect: seed 1's first divergence moved from tick 1058 to 1173 (obs[41], the
+  second enemy's relative x, 4.4e-5 px apart). Seeds 2 (810) and 3 (682) are
+  unchanged. Regression: `tests/test_brotato_contact_timing.cpp` case [5]
+  (two overlapping enemies: both slowed, exactly one damage event); reverting
+  the fix makes exactly those two checks fail.
+- Fixtures that queue a contact by hand (`tests/test_brotato_core.cpp` pursuer
+  and movement-switch blocks, `tests/test_brotato_combat_phase_parity.cpp`'s
+  serial-vs-parallel reconstruction) now set the reported bit alongside `epend`,
+  mirroring what `bt_player_contact_phase` records. Their assertions are
+  unchanged.
+
+### Deferred shot: the frame's flush runs hurt draws before shot draws
+
+- Second root cause, found independently: `weapon.gd:192-195` fires through
+  `call_deferred("deferred_shoot")` for every Weapon. `flush_queries` runs
+  before `SceneTree::iteration` (`main/main.cpp:2389-2406`), so the hurt's
+  `call_deferred` is queued FIRST and the single FIFO flush
+  (`scene_tree.cpp:603-611`) runs the hurt handler's two draws
+  (`player.gd:302` dodge `randf`, `player.gd:440` hurt-sound pick) BEFORE the
+  shot's four (accuracy `weapon.gd:353-355`, shooting-sound pick
+  `ranged_weapon_shooting_behavior.gd:10`, per-projectile spread `:18`,
+  `get_next_cooldown` `weapon.gd:315`).
+- The core drew the shot inline in `bt_ranged_step` and applied the hurt later,
+  i.e. the same six words in the opposite order. Both sides re-align at the end
+  of the frame, so the ONLY visible symptom was the shot's cooldown draw: seed 2
+  tick 792 assigned 51.2522 where retail assigned 49.1098, which the observer's
+  `clamp(left/cooldown)` then hid until tick 810, and which moved the next shot
+  from retail's 857 to the core's 859. Freeze length was never wrong: both are
+  15 ticks (`bt_ranged_recoil_freeze_frames(0.1f) = 2k+1`, k=7).
+- Fix: `BtState.wrng_pend[]/wrng_pend_rot[]` record the decision and
+  `bt_ranged_flush()` fires it in the flush phase, immediately after
+  `BT_CONTACT_APPLY_PHASE` in `bt_core_step`. Stats and the weapon origin are
+  re-read at flush time, as the source's `shoot()` does.
+- Measured: seed 2 tick 810/811/812 now read 0.981059313 / 0.95978272 /
+  0.938506126 against retail's 0.981059 / 0.959783 / 0.938506, and the next
+  shot is 857. Seed 2's first divergence moves from tick 810 to tick 854
+  (obs[35], the nearest enemy's x, ~0.016 px). Seeds 1 (1173) and 3 (682) are
+  unchanged.
+- Melee has the SAME deferral in the source (`weapon.gd:192-195` is the shared
+  base class) but assigns its cooldown inline when the swing starts
+  (`bt_melee_*` -> `bt_wfx_next_cooldown`, brotato_weapon_melee.h:897). The
+  header documents "the deferred-shoot frame no longer exists" as a deliberate
+  choice; that note is contradicted by the source and should be revisited with
+  the same `wpend` pattern once a melee trace is available to validate it.
+- Tests: `tests/test_brotato_weapon_ranged.cpp` and
+  `tests/test_brotato_player_weapon_effects.cpp` drive the module directly, so
+  their fixtures now call a `ranged_frame()` helper (`bt_ranged_step` +
+  `bt_ranged_flush`), which is what the real frame does; their assertions are
+  unchanged. A new case in the ranged test is the regression: two identical
+  states, one with a queued contact, must produce DIFFERENT cooldown draws
+  because the hurt's two draws precede the shot's four. With the old inline shot
+  exactly that check fails.
+
+### Deferred melee swing (same flush, slot order)
+
+- The deferral is not ranged-only: `weapon.gd:192-195` is the shared Weapon base,
+  so a melee swing's draws belong in the same flush. Landed as
+  `bt_melee_begin_swing` (decision, sets `wpn_melee_pending`) plus
+  `bt_melee_flush_slot` / `bt_melee_flush`, and `bt_core_step` now runs ONE
+  slot-ordered flush pass (`brotato_core.h:7462-7479`) that dispatches per slot:
+  a slot holds exactly one weapon, so "ranged then melee, per slot" degenerates
+  to plain ascending slot order, which is what retail's tree-order
+  `_physics_process` walk plus its `call_deferred` FIFO produce.
+- Why order matters here: seed 1 carries a MIXED loadout (measured from the
+  traces: `present_i = obs[79+8i] != 0`, `kind_i = int(round(obs[79+8i+2]))`
+  → seed 1's dominant table is melee at slots 0,1,3 and ranged at 2,4,5; seeds 2
+  and 3 are all-ranged). A ranged-then-melee two-pass order would draw
+  ranged-before-melee and diverge on seed 1.
+- Regression: `tests/test_brotato_weapon_melee.cpp::test_melee_deferred_swing_order`
+  (two identical states, one with a queued contact). Fixed: `wpn_cd[0]`
+  45.6530876 vs 44.9748764. Deferral reverted: both 44.9748764 (exactly one
+  check fails). Melee 182/182 and ranged 168/168 pass with the fix.
+
+### Contact narrowphase: support axis and frames
+
+- Root cause of seed 1's first raw difference (tick 1091, enemy @Enemy@731,
+  x 497.766479 vs retail 497.766266 = ~7 ULP): the engine **re-normalizes the
+  SAT axis** before building the circle supports
+  (`collision_solver_2d_sat.cpp:327` and `:341`:
+  `shape_A->get_supports(transform_A->basis_xform_inv(-best_axis).normalized(), …)`),
+  while the core passed `best_axis` (the TEST_POINT axis
+  `bt_v2normalized(ca - cb)`, measured |axis| = 0.99999994, i.e. not exactly
+  unit) straight into `bt_v2mul(axis, radius)`. For a near-tangential
+  circle↔circle pair the two contact points are a catastrophic cancellation
+  (~20 px points differing by ~0.005 px), so that 1 ULP of support error becomes
+  a 3.56e-4 rad error in the contact normal — measured independently by scanning
+  the contact angle, which reproduces retail's post-solve velocity at
+  δ = +3.57e-4 rad — and a 0.1% impulse error, i.e. 2.13e-4 px of position
+  error. FIXED in `brotato_physics.h` (the supports now use
+  `normalize(±best_axis)`, and the rectangle branch is passed the same
+  normalized axis). Wall pairs and any pair whose axis is already an exact unit
+  vector are bit-unchanged.
+- Seed 2's tick-539 residual is NOT the narrowphase, and the earlier "retail's
+  normal there is exactly (0,-1)" premise is retracted as a trace-semantics
+  misreading. Measured on the pinned engine with the exact retail geometry (both
+  wall decompositions, the circle CHARACTER body at (565.629456, 1517.54846),
+  r=22, shape offset (0,-3)): the engine reports
+  `local_pos=(565.629455566,1536.548461914)`,
+  `local_normal=(-0.000111284,-1)`,
+  `collider_pos=(565.629394531,1536.0)` — i.e. the engine's own closest point is
+  1 float32 ULP below the support's x, exactly as the core computes it, and not
+  `(0,-1)`. Independently: row-T `body_velocity` equals row-(T-1) `command`
+  bit-identically, so a row's "x preserved, y zeroed" describes the PREVIOUS
+  step's normal; step 538's normal is exactly (0,-1) and the core already
+  matches it, while step 539's impulse `(+0.004845,-18.819945)` is a tilted
+  normal `n.x/n.y = -2.5744e-4` on both sides. No (frame, support order,
+  alignment) combination tried reproduces all seven measured impulses, so the
+  endpoint-order idea was rejected rather than guessed into the code. The
+  remaining seed-2 discrepancy is therefore downstream of the contact data:
+  re-derive the acceptance criterion from the per-step impulse relation
+  (`bodyv(row S+1) - cmd(row S)`) before changing anything.
+- Both of these are the same *class*: a 1 ULP contact-point difference amplified
+  by a small penetration or a near-tangential pair. Neither is a wider tolerance
+  question and neither is allocator-dependent.
+
+- Verdicts for the three first-raw (float32-exact) differences, each measured
+  against the retail diagnostics rather than inferred:
+  - **seed 3, tick 293 (y, 1 ULP)** = the binary64 `decaying_bonus_speed`
+    accumulator. GDScript keeps it in binary64 and steps it by
+    `60 * (double)(float32)1/60 * 5` = 5.0000002607703209 per tick; the core
+    stepped an exact 5.0f in a float32 field, so after ~30 frames the move-speed
+    scalar was one float32 ULP low and the dominant command component and the
+    integrated position each moved 1 ULP. Independently reconstructed from
+    retail's own printed column: `-203 @253 -> -2.99999 @293` is 40 steps of
+    5.00000026. Fixed (`bt_decay_t`, `BT_DECAY_STEP_*`, binary64 `bt_move_speed`
+    narrowed once in `bt_move_input`, `bt_decay_t edecay[BT_MAX]`).
+  - **seed 1, tick 1091 (x, ~7 ULP)** = the un-normalized SAT axis in the circle
+    supports (see the narrowphase section above). Fixed.
+  - **seed 2, tick 539 (x and y, 1 ULP each)** = world-space vs shape-local
+    contact generation frames (same section). Being made faithful.
+  - A scout confirmed the decay fix alone does NOT explain seeds 1 and 2 at those
+    ticks: there the bias is below half an ULP of the move speed, so the
+    binary64 model and the float32 model produce a bit-identical speed scalar.
+
+### Remaining replay divergences (measured, not explained away)
+
+- Current first RAW (float32-exact) differences, nearest enemy vs the
+  diagnostics in `~/brotato_eval/parity_closure/full_enemies{1,2,3}.jsonl`:
+  seed 1 tick 1091 x (2.1e-4 px, ~2 ULP); seed 2 tick 539 x (6.1e-5, 1 ULP) and
+  y (1.2e-4, 1 ULP); seed 3 tick 293 y (1.2e-4, ~1 ULP). The tolerance-crossing
+  ticks are much later (1173 / 854 / 682) because the difference is one ULP of
+  the position and only grows through `normalize()`-based steering. So what
+  remains is the same *class* of defect the wall contact had: a single rounding
+  step somewhere in the enemy's per-frame motion, not a behavioural difference.
+  Reproduce with `~/nv_tmp/parity_close_probe.cpp` (build against the current
+  core) and compare the nearest enemy's position as float32, not as text.
+- Seed 3, tick 682, obs[37]: every enemy position matches exactly, and both
+  sides have killed exactly one enemy — but a *different* one. Retail kills the
+  enemy at (42.675, 1514.066) = `@Enemy@740`; the core kills the one at
+  (94.592, 1514.681), the *older* instance `@Enemy@733`, because the core
+  orders simultaneous victims by ascending `e_object_uid`
+  (`brotato_weapon_projectiles.h:960-1015`).
+- Verdict after source + measurement: retail's order here is not reproducible in
+  principle. `RID::operator<` compares the raw `RID_Data*` of the
+  `Area2DSW`/`Body2DSW` allocation (`core/rid.h:70-72`, pointers mode is the
+  build default), every stage that can reorder simultaneous victims is keyed by
+  a heap address or by LIFO insertion (monitor queue `SelfList::add` push_front,
+  `core/self_list.h`; `Map<Element *, PairData *>` in the hash-grid broadphase),
+  and repeated identical runs produced **7 distinct traces in 12 runs** (3
+  different `area_entered` orders in 4 BVH runs). Nothing in that chain is keyed
+  by instance id, slot, distance or creation order. ASLR alone does not flip it
+  (a uniform heap-base translation preserves order); the allocator's free/reuse
+  history does.
+- Consequence for comparison: the existing captures — including the seed-3
+  reference — were recorded with `damage_resolution.enabled=false`, i.e. the
+  vanilla `BROTATO_RL_ORDER_HURTS=0` path, whereas the core implements the
+  deterministic instance-id order that the bridge's `ORDER_HURTS=1` diagnostic
+  produces. The core is not answering the retail question at this frame; it is
+  answering the deterministic one. `EVAL.md:92-99` already documents that
+  `ORDER_HURTS=1` captures "are not retail performance evidence".
+- Decisive measurement (RUN): re-captured seed 3 with `BROTATO_RL_ORDER_HURTS=1`
+  and compared at tick 682. Under the deterministic ordering
+  (`mod_main.gd:_hurt_before`, `rl_cfg.gd:183`: ascending (victim instance id,
+  hitbox instance id) — the same rule the core implements at
+  `brotato_weapon_projectiles.h:960-1015`), **4/4 captures across two packs kill
+  `@Enemy@733`, the core's victim, and agree with the core to max |Δ| = 9.01e-06
+  with zero fields over tolerance**. The `ORDER_HURTS=0` reference kills
+  `@Enemy@740` instead. So this residual is a capture-convention difference, not
+  a core defect.
+- The reference's victim is confirmed to be a *sample* of a non-reproducible
+  order, by direct measurement rather than inference: two identical
+  `ORDER_HURTS=0` runs on the same pack/engine/actions disagree at row 682 and
+  choose different victims (1200 vs 1105 rows; 423 rows differ). Also, one
+  `ORDER_HURTS=1` run emitted `@740` first at tick 681 (so vanilla would have
+  resolved `@740`) yet still resolved `@733` — its takeover counters
+  (`units_taken_over=17`, `hurts_resolved=31/32`) confirm the flag took effect.
+- The new captures' own first divergence is ticks 714-718 (|Δ| 1.1-1.6e-05),
+  i.e. the float-order class handled above, with **0 applied-action mismatches**.
+  Artifacts: `~/nv_tmp/order_hurts_seed3/` (REPORT.txt, run_{h1,h1b,h1full,h0,h0b,oldA,oldB}.log,
+  packs `126da306…` fresh and `2d27250e…` = the reference pack).
+- Do not special-case tick 682 and do not widen tolerances.
+- Seed 2, tick 854, obs[35]: after the deferred-shot fix the first difference
+  is no longer the weapon clock. It is the nearest enemy's relative x, ~0.016 px
+  apart, with every selected enemy listed at the same printed position and the
+  player bit-identical; not yet root-caused.
+- Seed 1, tick 1173, obs[41]: the tick-1058 contact-set divergence above is
+  resolved. The new first difference is the second-nearest enemy's relative x,
+  4.4e-5 px apart (obs[41] = 35 + 6, i.e. enemy 2 field 0). Retail's
+  `body_velocity` lags its own `command` by one row throughout, which is engine
+  timing, not a core error; no root cause established for this residual yet.
+
+### Policy transfer recipe (train -> export -> play in the real game)
+
+- Config: `config/brotato.ini` (Demon, danger 5, endless) is what `./puffer train`
+  and `./puffer eval` load by default; policy dims `hidden_size = 256`,
+  `num_layers = 2`; core schema is `BT_OBS_SIZE` floats (161) and
+  `BT_ACTIONS = 31` (brotato_state.h:318).
+- Build the GPU trainer: `env TMPDIR=~/nv_tmp ./build.sh brotato --cu` (the
+  existing `./puffer` is the CUDA build; back it up first). Measured: ~8 min on
+  24 cores, and the rebuilt binary's config smoke passes.
+- Smoke (proves the loaded config is really Demon, not Bull):
+  `./puffer train --headless --base.run_id=smoke --base.log_dir=/tmp/smoke/logs
+  --base.checkpoint_dir=/tmp/smoke/ckpt --train.total_timesteps=8192`, then check
+  `character = demon`, `starting_weapon = weapon_ghost_scepter`, `endless = 1`,
+  `gamma = rw_gamma = 0.999` in `/tmp/smoke/logs/brotato/smoke.ini`.
+- Train: same command with a real budget and a real `--base.checkpoint_dir`; the
+  trainer writes `puf_save_weights` checkpoints (float32, registration order,
+  8-float aligned) into that directory.
+- Export: `python3 ocean/brotato/policy/export_policy.py --checkpoint <ckpt.bin>
+  --output <artifact.json> --hidden 256 --layers 2 --actions 31` (omit
+  `--obs-size` to take the live core width, or pass 161 to pin it; the exporter
+  rejects any other width).
+- VERIFIED on this machine (smoke, not a real run): one epoch is 524288
+  transitions (4096 agents x horizon 128); a budget below that produces no
+  checkpoint at all, so use >= 1e6 for any smoke. `./puffer train --headless
+  --base.run_id=exportsmoke --base.log_dir=/tmp/ck_smoke/logs
+  --base.checkpoint_dir=/tmp/ck_smoke/ckpt --train.total_timesteps=1000000`
+  wrote `/tmp/ck_smoke/ckpt/brotato/exportsmoke/0000000000524288.bin` in ~1 s and
+  printed the metric table (perf 1.000, score 5.750, episode_length 535).
+- Export VERIFIED on that checkpoint:
+  `python3 ocean/brotato/policy/export_policy.py --checkpoint <bin> --output
+  /tmp/ck_smoke/policy.json --hidden 256 --layers 2 --actions 31` wrote a
+  2.4 MB artifact reporting `format pufferlib-brotato-policy v1`,
+  `layout obs=203 hidden=256 layers=2 actions=31`, `core schema obs=203
+  matches=True`. NOTE: the live core schema is **203**, not the 161 quoted in
+  earlier handoff revisions.
+- Play that artifact in the real game (the item-10 command):
+  `python3 ocean/brotato/bridge/eval_game.py --policy /tmp/ck_smoke/policy.json
+  --action-source policy --seeds 1 ...` — eval_game.py:2531 passes it to the
+  launcher as `BROTATO_RL_POLICY_ARTIFACT` and sets `BROTATO_POLICY=1`, so the
+  game runs the trained policy and the harness reports the game-side score.
+
+### Coverage beyond Demon + ghost scepter (7 new captures)
+
+Captured with `eval_game.py --action-source script --seeds 1 --max-seconds 180
+--game-only` and `BROTATO_RL_ORDER_HURTS=1` (pack `550f7a65…`), then replayed
+through the CPU core with atol=rtol=1e-5. All captures exited 0 and every row
+was accepted at strict tick order.
+
+| profile | trace (under `~/nv_tmp/`) | ticks | first divergence |
+|---|---|---|---|
+| Knight + `weapon_knife_1` (melee) | `coverage/run_melee_1/…/rl_trace.melee_1.jsonl` | 898 | tick 215 obs[37] game=1.0 sim=0.0 |
+| Knight + `weapon_sword_2` | `coverage_shop/run_knight_1/…` | 1038 | tick 172 obs[82] game=1.0 sim=0.0 |
+| Boss, `--start-wave 20` (predator tick 63, invoker tick 66, max_hp 30713 both) | `coverage/run_boss_1/…` | 5639 | tick 262 obs[70] game=3.2 sim=0.0 |
+| Shop, script default (6 shops, 0 buys) | `coverage/run_shop_1/…` | 10800 | tick 172 obs[82] |
+| Shop + `SCRIPT_SHOP_ACTIONS=0,8` (0 buys, 1 failed) | `coverage/run_shopbuy_1/…` | 10800 | tick 172 obs[82] |
+| Shop + purchases (`ACTIONS=3 SHOP=0,8 HOLD=1`, 4 buys) | `coverage_buy/run_shopbuy2_1/…` | 10800 | tick 257 obs[82] |
+| Bull, weaponless (Bull has no weapon slot) | `coverage_bull/run_bulls_1/…` | 10800 | tick 519 obs[41] game=-0.010815 sim=-0.0108257 |
+
+- These diverge far earlier than the Demon endless traces (172-519 vs 854-1173)
+  and they are NOT ULP-scale: obs[82] is weapon slot 0's remaining-cooldown term
+  reading 1.0 in the game against 0.0 in the core, i.e. the game still has the
+  weapon mid-cooldown where the core has it ready. That is a systematic weapon
+  CLOCK difference in the campaign profiles, and it is the next thing to
+  root-cause — it is not explained by the deferred-shot fix, the melee deferral,
+  the decay fix, or the contact work.
+- The landed melee deferred-swing change is observation-neutral on all nine
+  traces held (including the melee one), so none of these captures validate it;
+  its regression test is the evidence it currently rests on.
+- Shop-phase parity is still evidenced only by the pre-existing Demon
+  `script_shops` capture (7 buys, first divergence tick 1415 obs[45]), because
+  the earliest shop in the new captures (tick 1319) lands after their first
+  divergence.
+- `BROTATO_RL_ORDER_HURTS=1` reproducibility horizon measured at ticks 3756 and
+  4420 (a level-up-stall cascade), so those caps are "no divergence within the
+  window", not parity.
+
+### ULP work: what is fixed, what is measured, and what is still open
+
+- Fixed and verified at the defect's own tick against the full-precision retail
+  diagnostics (`~/brotato_eval/parity_closure/full_enemies{k}.jsonl`), not against
+  the 6-decimal trace text:
+  - **seed 1, tick 1091** (7 ULP in an enemy x): the circle supports now use the
+    normalized SAT axis as the engine does. Measured 3/10 enemies off with a
+    worst case of 7 ULP before, 0/10 off after.
+  - **seed 3, tick 293** (1 ULP in y): `decaying_bonus_speed` is a binary64
+    accumulator stepped by 60 * (double)(float32)1/60 * 5. Measured 1/4 off
+    before, 0/4 off after, and the tick-293 command velocity narrows to the
+    retail float32 exactly. Its float32 revert reproduces the defect, so the A/B
+    is closed.
+  - **seed 2, tick 539** (1 ULP in x and y): NOT the narrowphase. The pinned
+    engine, given the exact retail geometry, reports the same 1-ULP-off closest
+    point and the same tilted normal our core does, so our contact data is
+    faithful there. The remaining candidate is downstream of the contact data;
+    re-derive the per-step impulse relation before changing anything.
+- Regression and its fix (found by bisect, not by inspection): my support-axis
+  normalization was correct for `get_supports` but I also moved the MARGIN onto
+  the normalized axis. The engine normalizes only for the supports
+  (`collision_solver_2d_sat.cpp:326/343`) and applies the margin along the RAW
+  axis (`:334` `+= -best_axis * margin_A`, `:351` `+= best_axis * margin_B`), so
+  the normalized form flipped the A-side sign by 2*margin = 0.16 px on every
+  contact that uses a margin — which is the player's circle sample in the motion
+  query. Symptom: the player's x pinned against the wall for hundreds of frames
+  and the replays first diverged at 844/439/426 instead of 1173/854/682. Fixed by
+  keeping normalized supports and raw-axis margins; the 1173/854/682 baseline is
+  restored and the isolated wall oracle stays bit-exact (2023.148803711).
+- Also decided from the source and landed: the `esup` comparison uses the real
+  decayed speed (`brotato_core.h`, `get_move_speed` is
+  `max(0, speed + bonus_speed + decaying_bonus_speed)`), not the `0.0f` the code
+  previously passed.
+- Honest status of the headline metric: the three tolerance crossings are
+  **unchanged at 1173 / 854 / 682**. The fixes above remove the specific
+  differences they target, but a long tail of other differences reaches the
+  tolerance first — e.g. with everything above landed, seed 3's first
+  full-precision difference is now tick 135 (@Enemy@734, x 16.544888 vs
+  16.5448837) and seed 1's is tick 1200 on the PLAYER (939.262268 vs 944.644348,
+  the same retail pull/knockback the player never reproduces). Those are the next
+  targets, not the ones just fixed.
+- Measurement note: comparing against the trace's obs is only meaningful at the
+  1e-5 tolerance, because the bridge prints observations at 6 decimals; exact
+  float32 comparisons must use the diagnostics file (full precision) or the
+  engine.
+
+### Seed 1's remaining divergence is a cascade, not a separate defect
+
+With every fix above landed, seed 1 matches the retail diagnostics exactly
+through tick 1199 (player px/py identical to the last bit at 1194-1199) and then
+at tick 1200 the retail player does NOT move where ours moves 5.382 px, after
+which both are pinned at the floor. Retail's player is blocked starting one frame
+earlier than ours; by 1200 the difference is 5.382 px = 1.35 frames of walking
+(240 px/s / 60). The block is an obstacle whose position differs, and the first
+enemy-level difference in this seed is the 4.4e-5 px at tick 1173 (obs[41]),
+so the player's jump is downstream of that enemy difference, not an independent
+player bug. Target the enemy difference at (or before) 1173, not the player.
+
+### Seed 1's tick-1119 difference is the ordering convention, not a core defect
+
+Measured directly (new capture, same bridge pack `126da306…`, same action file,
+`BROTATO_RL_ORDER_HURTS=1`, 1800 ticks, CHECK OK, 0 input mismatches):
+
+| run | victim at tick 1119 |
+|---|---|
+| vanilla reference `run_eval1` (OH=0) | `@Enemy@745` |
+| core (ascending `e_object_uid`) | `@Enemy@731` |
+| bridge with `ORDER_HURTS=1` | **`@Enemy@731`** — agrees with the core |
+
+The simultaneous set is visible in the bridge's own event log: three enemies
+(`27164`, `28062`, `28294`) entered the weapon hitbox area in one flush at
+physics frame 1120, so the victim really is a precedence question — and the
+ordered rule picks the same unit the core picks. So the earlier framing ("seed
+1's gap is a cascade from a core defect at 1119") is corrected: the 1119 victim
+difference is a capture-convention difference, exactly like seed 3's tick 682.
+The same capture also settles seed 3: under `ORDER_HURTS=1` (`run_h1full`,
+1248 rows) the core's first divergence moves off tick 682 to tick 715
+(obs[45], 0.025 px).
+
+What remains for seed 1 under the deterministic oracle is a fresh 1-ULP
+difference: comparing the core against the OH=1 capture's diagnostics, the first
+full-precision difference is tick 1162 on `@Enemy@745`'s **y**
+(1500.913086 vs 1500.91296; 1 ULP at 1500 is 1.22e-4). Inputs at that tick are
+identical — command `[239.484222, 46.725891]`, speed 244, speed_rand -6, decay
+0, knockback 0 — and the frame has an active ENEMY-vs-ENEMY contact pair
+(`[3,10]`) plus a wall contact (`[1,194]`), so this is the same class as the
+earlier contact-frame fixes but on a dynamic-dynamic pair. That pair's A/B roles
+come from the engine's broadphase creation order, which this core approximates
+as lower-body-index-first; whether that approximation is the cause is the next
+thing to measure, not to assume.
+
+- Artifacts: `~/nv_tmp/order_hurts_seed1/` (run_s1h1, s1h1_enemy_diag,
+  s1h1_enemy_diag.events, run_s1.sh), `~/nv_tmp/order_hurts_seed3/run_h1full/`.
+- Replay acceptance must be run against `ORDER_HURTS=1` captures. Against the
+  vanilla captures the crossings read 1173 / 854 / 682, but at least two of
+  those are provably convention differences.
+
+### Campaign weapon trigger: the first systematic (non-ULP) divergence
+
+- Profile: `character_knight` + `weapon_sword_2`, script actions, campaign
+  (`~/nv_tmp/coverage/run_knight_1/rl_out/rl_trace.knight_1.jsonl`, 1038 rows).
+  The game's slot-0 cooldown resets (= shots) at ticks **172, 254, 337, 416,
+  498, 575, 662, 739, 825**; the core fires at **173, 255, 338, 415, 497, 580,
+  664, 745, 826** — ±1 frame at the boundary, then drift, because
+  `get_next_cooldown()` draws a RANDOM cooldown, so a one-frame shift in *when*
+  the draw happens moves every later shot.
+- The decision terms, measured with one shared probe init
+  (`~/nv_tmp/bt_probe_init.h` — every scratch probe must use it or the regime
+  differs and you get a phantom divergence): at the END of tick 171 the core's
+  `tdist` is 251.782 (> `max_range+50` = 250, so no fire in 172 — consistent
+  with our own state), and at the END of 172 it is 245.981 (so we fire in 173).
+  The game fires in 172, i.e. its decision saw a distance ≤ 250 at the START of
+  172, when the player-to-enemy centre distance was 257.63.
+- So the open question is precise: what distance does the game measure? The
+  source measures from the WEAPON NODE's `global_position` to the target's Node
+  position (`weapon.gd:243-254`), not from the player centre. Our `bt_melee_origin`
+  puts the weapon at player+(0,+6) for this facing; ~4-6 px more offset toward the
+  target would explain the frame difference. Measured, not inferred: the bridge's
+  `BROTATO_RL_ENEMY_DIAG` dump now carries, per weapon, `global_position`,
+  `max_range`/`min_range`, `targets_in_range`, `target_valid`, `target_dist`,
+  `target_pos` and the player's `_current_movement`
+  (`bridge/mod/.../mod_main.gd:1418-1447`), so a capture answers it directly.
+- Probe-artifact warning (cost real time twice): the same tick had 4 enemies in
+  one probe and 5 in another purely because one set `wave_ovr` and the other did
+  not. The enemy set, not the code under test, was what differed.
+
+### Fixed: melee `should_shoot` band test must truncate the distance to int
+
+- Source: `weapon.gd:268-291 should_shoot` (shared by melee and ranged) tests
+  `Utils.is_between(_current_target[1], min_range, max_range + 50)`, and
+  `Utils.is_between(number: int, min_value: int, max_value: int, including := true)`
+  (singletons/utils.gd:298-302) declares its arguments **INT**, so GDScript
+  narrows the float distance toward zero *before* comparing.
+- The ranged path already reproduced that with a C int cast and an engine
+  verification (`brotato_weapon_ranged.h:630-640`); the **melee** path was still
+  comparing floats (`brotato_weapon_melee.h:1206`), so a target a fraction of a
+  pixel outside the band was rejected where the game accepts it.
+- Measured on the retail Knight campaign capture (same pack, seed 1, script
+  actions, `~/nv_tmp/knight_diag/harness1/`): at tick 172 the game's logged
+  `_current_target[1]` was **250.195923** against `max_range` 200, and it fired
+  (`int(250.195923) = 250 <= 250`); the core's float compare said
+  `250.01 > 250` and waited. First three swings: game 172/254/337, core
+  **173/255/338 before → 172/254/337 after**.
+- Regression: `tests/test_brotato_weapon_melee.cpp::test_band_test_truncates_to_int`
+  (a target 0.4 px outside the band must still swing-start; 1.4 px outside must
+  not). Reverting only the int cast makes exactly that check fail. Suite: 187
+  checks in that file, 0 failures.
+- Instrumentation added (diagnostic only, no behaviour change): the bridge's
+  enemy diag now carries, per weapon, `global_position`, `max_range`/`min_range`,
+  `targets_in_range`, `target_valid`, `target_dist`, `target_pos` and the
+  player's `_current_movement` (`bridge/mod/.../mod_main.gd:1418-1447`), which is
+  what turned this from a guess into a measurement. `check_gdscript.sh` passes.
+- Next divergence in that same capture, now at tick 182 obs[37] (nearest enemy
+  hp fraction: game 1.0, core 0.0): our swing damages/kills a different enemy
+  than the game's. That is the next class.
+
+### Next class: melee hitbox window and in-window entry (measured, not yet fixed)
+
+Same retail capture (Knight + `weapon_sword_2`, seed 1, script actions, pack with
+the instrumented mod, `~/nv_tmp/knight_diag/harness2/` and `.../run_k2/`):
+
+| | hitbox live window | first damage frame | enemy at that frame |
+|---|---|---|---|
+| game | 179-198 | **183** | `@Enemy@729` (1235.397, 969.028) |
+| core | 180-199 | **182** | (1235.131, 973.236) |
+
+- The game's own record is `hitbox_disabled` (the Hitbox's CollisionShape2D
+  `disabled`, flipped by `_collision.set_deferred("disabled", …)` in
+  overlap/hitbox.gd:105-110), logged per frame now in the bridge diag; the core's
+  equivalent is `wpn_melee_hit_on[]`. So this is measured on both sides, not
+  inferred from damage.
+- Two things differ and they are NOT the same one frame: the window STARTS one
+  frame later in the core (180 vs 179) while the damage lands one frame EARLIER
+  (182 vs 183), i.e. the in-window entry is two frames apart (+2 vs +4 from the
+  window start). Positions are bit-identical through 181 and the enemy moves
+  ~4.2 px/frame, so the in-window difference is a ~4 px geometry difference, not
+  a deferral: the hitbox rect/extents or its animated centre offset, or the
+  enemy hurtbox radius, differs slightly. Source geometry for this weapon:
+  `weapons/melee/sword/sword.tscn` — Hitbox `Collision` at local (-32, 0) with a
+  RectangleShape2D of extents (112, 32), sprite at (24, 0).
+- Do NOT change the window and the geometry independently without re-measuring:
+  moving the window one frame earlier while leaving the entry as-is would put the
+  damage one frame EARLIER still.
+- Instrumentation to reuse: the diag's per-weapon `hitbox_disabled`,
+  `sprite_position`, `tween_runtime`, `target_dist`; the core's `wpn_melee_hit_on`
+  and `wpn_melee_phase` via the probe in `~/nv_tmp/melee_terms2.cpp`; and
+  `~/nv_tmp/compare_weapon_decision.py` for decision-by-decision comparison.
+
+### Fixed: a swing's overlap damages one frame later (the deferred Hurtbox handler)
+
+- Source: every Hurtbox's `area_entered` is connected to a handler that
+  `call_deferred`s the real damage (`unit.gd:610-611`), so an overlap seen in
+  frame N damages in frame N+1's `MessageQueue` flush -- the same mechanism the
+  player-contact path already models ("an overlapping static enemy damages one
+  step late").
+- Measured on the retail Knight capture using the game's own logged hitbox
+  geometry, not inferred from damage: at tick 182 the game's rect (centre
+  (1241.411, 876.213), rot 93.70 deg, half-extents (112, 32)) already contained
+  the target's hurt centre (local (94.23, 0.20)) and the damage still landed at
+  **183**.  The core damaged in the detection frame, so every melee kill was one
+  frame early -- measured as the first divergence at tick 182.
+- Fix: `bt_melee_queue_hit` records `[object uid, weapon slot, detection tick]`
+  (`BtState.mhit_*`, 64 entries; overflow applies immediately so a hit is never
+  dropped) and `bt_melee_mhit_drain` runs in the frame's flush, before the
+  slot-ordered shot flush, delivering only entries whose stamp is older than the
+  current tick.  Applied to the ENTITY KEYED ON THE OBJECT UID, because a
+  recycled slot is a different unit.  `bt_melee_apply_hit` re-reads the weapon's
+  stats, effect rows, origin and rotation at delivery time, as the source's
+  deferred handler reads the live state.
+- Verified: the overlap queues at 182 with the target still at 4 hp (`mhit_n=1`)
+  and the damage lands at 183 -- the retail frame.  The capture's first
+  divergence moved **182 -> 267**.  Across the three Demon traces nothing moved
+  (1173 / 854 / 682), which is the expected blast radius: those weapons are
+  ranged.
+- Regressions: `test_melee_hit_is_deferred_one_frame` (the overlap frame must not
+  damage; the next frame must) -- reverting the queue makes exactly its two
+  checks fail -- and the melee fixture now advances the tick and drains the flush
+  before the `_physics_process` pass, which is what the real frame does.
+

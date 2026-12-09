@@ -46,6 +46,8 @@ var crate_takes := 0
 var crate_recycles := 0
 var failures := 0
 var last_error := ""
+var clean_actions := false
+var action_count := 31
 
 
 func _note(message: String) -> void:
@@ -87,33 +89,82 @@ func shop_offers(shop) -> Array:
 	return offers
 
 
+func _buy_shop_slot(shop, slot_idx: int) -> Dictionary:
+	var container = shop._get_shop_items_container(0)
+	if container == null:
+		return _fail("shop_container_missing")
+	var slots = container.get("_shop_items")
+	if typeof(slots) != TYPE_ARRAY or slot_idx >= slots.size():
+		return _fail("shop_slot_%d_empty" % slot_idx)
+	var slot = slots[slot_idx]
+	if slot == null or not slot.active or slot.item_data == null:
+		return _fail("shop_slot_%d_empty" % slot_idx)
+	if RunData.get_player_currency(0) < slot.value:
+		return _fail("shop_slot_%d_insufficient_currency" % slot_idx)
+	var data = slot.item_data
+	if not (data is ItemData or data is WeaponData):
+		return _fail("shop_slot_%d_unsupported_type" % slot_idx)
+	container.on_shop_item_buy_button_pressed(slot)
+	if slot.active:
+		return _fail("shop_slot_%d_purchase_not_applied" % slot_idx)
+	shop_buys += 1
+	shop_actions_done += 1
+	return {"ok": true, "kind": "buy_weapon" if data is WeaponData else "buy_item"}
+
+
 func shop_action(shop, action: int) -> Dictionary:
 	if shop == null:
 		return _fail("shop_scene_missing")
+	if clean_actions:
+		if action >= 9 and action <= 12:
+			return _buy_shop_slot(shop, action - 9)
+		if action == 13:
+			shop._on_RerollButton_pressed(0)
+			shop_rerolls += 1
+			shop_actions_done += 1
+			return {"ok": true, "kind": "reroll"}
+		if action == 14:
+			shop._on_GoButton_pressed(0)
+			shop_skips += 1
+			shop_actions_done += 1
+			return {"ok": true, "kind": "skip"}
+		if action >= 15 and action <= 20:
+			if RunData.get_player_effect_bool(Keys.lock_current_weapons_hash, 0):
+				return _fail("weapons_locked_by_knot")
+			var wslot: int = action - 15
+			var cweapons: Array = RunData.get_player_weapons(0)
+			if cweapons.size() < 2 or wslot >= cweapons.size() or cweapons[wslot] == null:
+				return _fail("recycle_slot_%d_empty" % wslot)
+			var wdata = cweapons[wslot]
+			var count_before: int = cweapons.size()
+			if wdata.get("upgrades_into") != null and shop.has_method("_on_item_combine_button_pressed"):
+				var dups := 0
+				for weapon in cweapons:
+					if weapon != null and ItemService.is_same_weapon(weapon, wdata):
+						dups += 1
+				if dups >= 2:
+					shop._on_item_combine_button_pressed(wdata, 0)
+					if RunData.get_player_weapons(0).size() == count_before - 1:
+						shop_combines += 1
+						shop_actions_done += 1
+						return {"ok": true, "kind": "combine", "slot": wslot,
+							"weapon": str(wdata.get("my_id"))}
+			if not shop.has_method("_on_item_discard_button_pressed"):
+				return _fail("shop_recycle_handler_missing")
+			shop._on_item_discard_button_pressed(wdata, 0)
+			if RunData.get_player_weapons(0).size() != count_before - 1:
+				return _fail("shop_recycle_not_applied")
+			shop_recycles += 1
+			shop_actions_done += 1
+			return {"ok": true, "kind": "recycle", "slot": wslot,
+				"weapon": str(wdata.get("my_id"))}
+		if action >= 21 and action <= 24:
+			return _shop_ban_offer(shop, action - 21)
+		if action >= 31 and action <= 34:
+			return _shop_lock_toggle(shop, action - 31)
+		return _fail("unsupported_shop_action_%d" % action)
 	if action >= 0 and action <= 3:
-		var container = shop._get_shop_items_container(0)
-		if container == null:
-			return _fail("shop_container_missing")
-		var slots = container.get("_shop_items")
-		if typeof(slots) != TYPE_ARRAY or action >= slots.size():
-			return _fail("shop_slot_%d_empty" % action)
-		var slot = slots[action]
-		if slot == null or not slot.active or slot.item_data == null:
-			return _fail("shop_slot_%d_empty" % action)
-		if RunData.get_player_currency(0) < slot.value:
-			return _fail("shop_slot_%d_insufficient_currency" % action)
-		var data = slot.item_data
-		if not (data is ItemData or data is WeaponData):
-			return _fail("shop_slot_%d_unsupported_type" % action)
-		# The container enforces affordability/delay and emits shop_item_bought.
-		# BaseShop's connected callback debits currency, consumes the offer and
-		# applies the item; calling buy_item directly would grant a free item.
-		container.on_shop_item_buy_button_pressed(slot)
-		if slot.active:
-			return _fail("shop_slot_%d_purchase_not_applied" % action)
-		shop_buys += 1
-		shop_actions_done += 1
-		return {"ok": true, "kind": "buy_weapon" if data is WeaponData else "buy_item"}
+		return _buy_shop_slot(shop, action)
 	if action == 4:
 		shop._on_RerollButton_pressed(0)
 		shop_rerolls += 1
@@ -179,6 +230,7 @@ func shop_action(shop, action: int) -> Dictionary:
 func verify_shop(shop, kind: String, before: Dictionary, scene_name: String) -> Dictionary:
 	var now := {
 		"gold": RunData.get_player_gold(0),
+		"currency": RunData.get_player_currency(0),
 		"offers": str(shop_offers(shop)) if shop != null else "",
 		"scene": scene_name,
 		"weapon_count": RunData.get_player_weapons(0).size(),
@@ -192,10 +244,10 @@ func verify_shop(shop, kind: String, before: Dictionary, scene_name: String) -> 
 	var error := ""
 	match kind:
 		"buy_item", "buy_weapon":
-			if now["gold"] != before["gold"]:
+			if now["gold"] != before["gold"] or now["currency"] != before.get("currency", now["currency"]) or now["offers"] != before["offers"]:
 				applied = 1
 			else:
-				error = "gold unchanged (%s -> %s)" % [str(before["gold"]), str(now["gold"])]
+				error = "currency unchanged (%s -> %s)" % [str(before.get("currency")), str(now["currency"])]
 		"reroll":
 			if now["offers"] != before["offers"]:
 				applied = 1
@@ -305,6 +357,7 @@ func _shop_ban_offer(shop, slot: int) -> Dictionary:
 func shop_snapshot(shop, scene_name: String) -> Dictionary:
 	return {
 		"gold": RunData.get_player_gold(0),
+		"currency": RunData.get_player_currency(0),
 		"offers": str(shop_offers(shop)) if shop != null else "",
 		"scene": scene_name,
 		"weapon_count": RunData.get_player_weapons(0).size(),
@@ -347,6 +400,22 @@ func level_up_action(ui, action: int) -> Dictionary:
 	if ui == null:
 		return _fail("upgrades_ui_missing")
 	var container = ui._get_player_container(0)
+	if clean_actions:
+		if container != null and typeof(container.get("_button_pressed")) == TYPE_BOOL and bool(container.get("_button_pressed")):
+			return _fail("level_up_button_delay_active")
+		if action == 13:
+			return _level_up_reroll(ui, container)
+		if action == 29 or action == 30:
+			return _crate_action(container, action)
+		var slot_idx: int = action - 25
+		if slot_idx < 0 or slot_idx > 3:
+			return _fail("unsupported_level_up_action_%d" % action)
+		var clean_offers := level_up_offers(ui)
+		if slot_idx >= clean_offers.size() or clean_offers[slot_idx] == null:
+			return _fail("level_up_offer_%d_unavailable" % slot_idx)
+		container._on_choose_button_pressed(clean_offers[slot_idx])
+		level_ups_chosen += 1
+		return {"ok": true, "kind": "level_up", "offer": slot_idx}
 	if action == 4:
 		return _level_up_reroll(ui, container)
 	if action == 29 or action == 30:
@@ -477,13 +546,115 @@ func level_up_snapshot(ui) -> Dictionary:
 # Deterministic progression fallback, used when the action source is script or
 # when the policy's action is not valid for the phase.
 func scripted_shop_action(step_index: int, reroll_budget: int, rerolls_done: int) -> int:
+	if clean_actions:
+		if rerolls_done < reroll_budget:
+			return 13
+		return 14
 	if rerolls_done < reroll_budget:
 		return 4
 	return 8
 
 
 func scripted_level_up_action(_step_index: int) -> int:
-	return 0
+	return 25 if clean_actions else 0
+
+
+func live_action_mask(phase: int, scene) -> PoolByteArray:
+	var n_act: int = max(31, action_count)
+	var mask := PoolByteArray()
+	mask.resize(n_act)
+	for i in range(n_act):
+		mask[i] = 0
+	if phase == 0:
+		for i in range(9):
+			mask[i] = 1
+		return mask
+	if phase == 2:
+		var ui = scene.get("_upgrades_ui") if scene != null and is_instance_valid(scene) else null
+		var container = ui._get_player_container(0) if ui != null and is_instance_valid(ui) and ui.has_method("_get_player_container") else null
+		if container != null:
+			var icont = container.get("_items_container")
+			if icont != null and is_instance_valid(icont) and icont.visible and container.get("_item_data") != null:
+				mask[29] = 1
+				mask[30] = 1
+				return mask
+		var offers := level_up_offers(ui)
+		var present_n := 0
+		for i in range(min(4, offers.size())):
+			if offers[i] != null:
+				mask[25 + i] = 1
+				present_n += 1
+		if present_n == 0:
+			mask[25] = 1
+		if container != null and present_n > 1:
+			var btn_busy: bool = typeof(container.get("_button_pressed")) == TYPE_BOOL and bool(container.get("_button_pressed"))
+			var rr_btn = container.get("_reroll_button")
+			if not btn_busy and rr_btn != null and is_instance_valid(rr_btn) and rr_btn.visible:
+				var rr_p: float = float(container.get("_reroll_price")) if container.get("_reroll_price") != null else 0.0
+				var pgold: float = float(RunData.get_player_gold(0))
+				if pgold >= rr_p:
+					mask[13] = 1
+		return mask
+	# Phase 1: Shop (actions 9..24)
+	mask[14] = 1
+	if scene == null or not is_instance_valid(scene):
+		return mask
+	var scont = scene._get_shop_items_container(0) if scene.has_method("_get_shop_items_container") else null
+	var cur: float = float(RunData.get_player_currency(0))
+	var ban_ok: bool = bool(RunData.is_ban_mode_active) and bool(RunData.is_ban_active_in_current_run()) and ban_tokens() > 0
+	var lock_disabled: bool = bool(RunData.get_player_effect_bool(Keys.disable_item_locking_hash, 0))
+	if scont != null and is_instance_valid(scont):
+		var delay_on: bool = bool(scont.get("_is_delay_active")) if typeof(scont.get("_is_delay_active")) == TYPE_BOOL else false
+		var slots = scont.get("_shop_items")
+		if typeof(slots) == TYPE_ARRAY:
+			for i in range(min(4, slots.size())):
+				var sitem = slots[i]
+				if sitem == null or not sitem.active or sitem.item_data == null:
+					continue
+				var sdata = sitem.item_data
+				var sprice: float = float(sitem.value)
+				if not delay_on and cur >= sprice:
+					if sdata is WeaponData:
+						if scont.has_method("_can_weapon_be_bought") and bool(scont.call("_can_weapon_be_bought", sitem)):
+							mask[9 + i] = 1
+					elif sdata is ItemData:
+						mask[9 + i] = 1
+				if ban_ok and (sdata is ItemData) and not RunData.players_data[0].banned_items.has(sdata.my_id_hash):
+					mask[21 + i] = 1
+				if n_act >= 35 and not lock_disabled and not bool(sitem.locked) and bool(sdata.get("is_lockable")):
+					mask[31 + i] = 1
+	var free_rr := false
+	var frees = scene.get("_free_rerolls")
+	if typeof(frees) == TYPE_ARRAY and frees.size() >= 1 and int(frees[0]) > 0:
+		free_rr = true
+	var bonus = scene.get("_has_bonus_free_reroll")
+	if typeof(bonus) == TYPE_ARRAY and bonus.size() >= 1 and bool(bonus[0]):
+		free_rr = true
+	var prices = scene.get("_reroll_price")
+	var rr_cost: float = float(prices[0]) if (typeof(prices) == TYPE_ARRAY and prices.size() >= 1) else 999999.0
+	if free_rr or float(RunData.get_player_gold(0)) >= rr_cost:
+		mask[13] = 1
+	var wpns: Array = RunData.get_player_weapons(0)
+	var w_locked: bool = bool(RunData.get_player_effect_bool(Keys.lock_current_weapons_hash, 0))
+	var cur_wave: int = int(RunData.current_wave)
+	if wpns.size() >= 2 and not w_locked:
+		for w in range(min(6, wpns.size())):
+			if wpns[w] != null:
+				var wdata = wpns[w]
+				var wstem := str(wdata.get("weapon_id"))
+				if cur_wave < 25 and wstem == "weapon_ghost_scepter":
+					var can_comb := false
+					if wpns.size() >= 6 and wdata.get("upgrades_into") != null:
+						var dups := 0
+						for ow in wpns:
+							if ow != null and ItemService.is_same_weapon(ow, wdata):
+								dups += 1
+						can_comb = (dups >= 2)
+					if can_comb:
+						mask[15 + w] = 1
+				else:
+					mask[15 + w] = 1
+	return mask
 
 
 func report() -> Dictionary:

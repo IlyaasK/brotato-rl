@@ -51,6 +51,10 @@ __device__ static const float OSRS_ITEM_OBS_TABLE_DEV
 #ifdef PUFFER_CRAFTAX
 #include "../ocean/craftax/craftax.cu"
 #endif
+#ifdef PUFFER_BROTATO_FAST
+#include "../ocean/brotato_fast/brotato_fast_policy.cu"
+#include "../ocean/brotato_fast/brotato_fast_net.cu"
+#endif
 
 // Override encoder vtable when this env has a custom net. No-op otherwise.
 static void create_custom_encoder(Encoder* enc) {
@@ -78,6 +82,8 @@ static void create_custom_encoder(Encoder* enc) {
     create_osrs_entity_encoder<&OSRS_INFERNO_ENTITY_DESCRIPTOR>(enc);
 #elif defined(PUFFER_OSRS_ZULRAH) || defined(PUFFER_OSRS_PVP)
     create_osrs_entity_encoder<&OSRS_EQUIPMENT_ENTITY_DESCRIPTOR>(enc);
+#elif defined(PUFFER_BROTATO_FAST)
+    create_brotato_fast_encoder(enc);
 #else
     (void)enc;
 #endif
@@ -86,7 +92,13 @@ static void create_custom_encoder(Encoder* enc) {
 static void create_custom_decoder(Decoder* dec) {
 #ifdef PUFFER_NETHACK
     create_nethack_decoder(dec);
+#elif defined(PUFFER_BROTATO_FAST)
+    create_brotato_fast_decoder(dec);
 #else
     (void)dec;
 #endif
 }
+
+#ifdef PUFFER_BROTATO_FAST
+#define PUFFER_NETHACK
+#endif

@@ -1,6 +1,13 @@
 #ifndef PUFFER_BROTATO_METAL_H
 #define PUFFER_BROTATO_METAL_H
 #import <Metal/Metal.h>
+/* The MSL kernel compiles the core with __METAL_VERSION__ (and defines BT_METAL
+ * as the backend marker, see brotato_metal.mm), i.e. BT_HAS_F64 == 0.  The host
+ * view has to take the SAME branch: BtState has width-dependent fields (the
+ * binary64 decaying_bonus_speed accumulator, brotato_state.h), and the
+ * kernel/host layout probe in brotato_metal.mm rejects a library whose
+ * sizeof(BtState)/offsets disagree with this translation unit. */
+#define BT_METAL 1
 #include "brotato_state.h"
 
 /* Metal GPU backend for the shared Brotato core.

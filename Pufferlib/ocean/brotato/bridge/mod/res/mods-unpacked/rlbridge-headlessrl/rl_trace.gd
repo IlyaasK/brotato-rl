@@ -43,6 +43,14 @@ var header_written := false
 var partial_mode := false
 
 var _file = null
+# Opt-in raw float32 observation dump (BROTATO_RL_OBS_BIN): the JSON trace prints
+# numbers at GDScript's default precision (~6 significant digits, JSON.print ->
+# String::num), which is coarser than the float32 the core and the game actually
+# carry, so bit-exact core-vs-game comparisons need the raw values.  Rows are
+# appended as obs_length float32 little-endian, in tick order, one row per
+# write_record that the JSON trace also accepted.
+var obs_bin = null
+var obs_bin_rows := 0
 
 
 func configure(partial: bool) -> void:
@@ -66,6 +74,15 @@ func open_trace(trace_path: String) -> bool:
 	if open_error != OK:
 		return false
 	_file = file
+	return true
+
+
+func open_obs_bin(obs_bin_path: String) -> bool:
+	obs_bin = File.new()
+	if obs_bin.open(obs_bin_path, File.WRITE) != OK:
+		obs_bin = null
+		return false
+	obs_bin_rows = 0
 	return true
 
 
@@ -102,6 +119,13 @@ func write_record(record: Dictionary) -> void:
 	_sanitize_non_finite(record)
 	_file.store_line(JSON.print(record))
 	rows_written += 1
+	if obs_bin != null and record.has("obs"):
+		# PoolRealArray has no to_byte_array() in this engine build, so store the
+		# float32 words one at a time (File.store_float is 32-bit on this build).
+		var raw := PoolRealArray(record["obs"])
+		for index in range(raw.size()):
+			obs_bin.store_float(float(raw[index]))
+		obs_bin_rows += 1
 	if rows_written % 10 == 0:
 		_file.flush()
 

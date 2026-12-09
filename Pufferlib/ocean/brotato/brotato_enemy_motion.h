@@ -1393,5 +1393,65 @@ BT_HD static BtVec2 bt_enemy_move(BT_DEVICE BtState* s, int slot) {
     int node = bt_mov_node(s, slot);
     BT_CONST_PTR(BtMovSpec) spec = (node == BT_MAX_STATES)
         ? &BT_MOV_ROOT[kind] : &BT_MOV_STATE[kind][node];
+    /* Source check, MEASURED NEUTRAL: MovementBehavior.get_movement reads
+     * `_parent.global_position` (the root), so passing ex/ey instead of the
+     * lagged hurtbox child ehx/ehy was tried -- all five sweep captures and the
+     * pinned tests came out bit-identical (610/854/1119/1173/1415 unchanged), i.e.
+     * the two arrays hold the same pose at this point in the step.  The hurtbox
+     * child's one-frame lag (slot 0 at tick 608: ex.x 1982.62402 vs ehx.x
+     * 1982.62988 = the root's tick-607 x) therefore develops LATER in the frame
+     * and is not what feeds the direction. */
     return bt_mov_beh(s, slot, node, spec, kind, s->ehx[slot], s->ehy[slot]);
+}
+
+/* Read-only MovementBehavior.get_target_position() at the force callback.
+ * Unlike get_movement(), this must not refresh a random target or consume RNG. */
+BT_HD static int bt_enemy_force_target(BT_DEVICE BtState* s, int slot,
+                                       BT_THREAD BtVec2* target) {
+    int kind = s->ekind[slot], node = bt_mov_node(s, slot);
+    BT_CONST_PTR(BtMovSpec) spec = node == BT_MAX_STATES
+        ? &BT_MOV_ROOT[kind] : &BT_MOV_STATE[kind][node];
+    int beh = s->mv_boost[slot] ? BT_INITBEH_MOV_FOLLOW_TARGET : (int)spec->beh;
+    unsigned short inst = s->e_instance[slot];
+    if (beh == BT_INITBEH_MOV_STARGAZER && s->mv_angry[slot])
+        beh = BT_INITBEH_MOV_FOLLOW_TARGET;
+    if (inst == (unsigned short)BT_POOL_NO_INST) return 0;
+    float tx = s->px, ty = s->py;
+    if (s->e_charmed[slot]) {
+        bt_enemy_charm_target(s, slot, &tx, &ty);
+        if (beh == BT_INITBEH_MOV_STAY_IN_RANGE || beh == BT_INITBEH_MOV_FOLLOW_RAND_AROUND)
+            beh = BT_INITBEH_MOV_TARGET_RAND_POS;
+    }
+    if (beh == BT_INITBEH_MOV_DETECT_TARGET)
+        beh = (*bt_pool_mvflag(s, inst, node) & 1u) ? (int)spec->sub : (int)spec->pre;
+    switch (beh) {
+    case BT_INITBEH_MOV_FOLLOW_TARGET:
+        *target = bt_v2(tx, ty); return 1;
+    case BT_INITBEH_MOV_GO_MAP_CENTER:
+        *target = bt_v2(BT_ARENA_W * 0.5f, BT_ARENA_H * 0.5f); return 1;
+    case BT_INITBEH_MOV_STAY_IN_RANGE: {
+        BtVec2 dir = bt_v2normalized(bt_v2(s->ex[slot] - tx, s->ey[slot] - ty));
+        float range = bt_mov_val(s, slot, node, BT_INITDEST_MOV_ACTUAL_RANGE);
+        *target = bt_v2(tx + range * dir.x, ty + range * dir.y); return 1;
+    }
+    case BT_INITBEH_MOV_FOLLOW_RAND_AROUND: {
+        float ox = bt_mov_val(s, slot, node, BT_INITDEST_MOV_DIST_X);
+        float oy = bt_mov_val(s, slot, node, BT_INITDEST_MOV_DIST_Y);
+        if (!(spec->flags & BT_MOVFK_ALLOW_WITHIN)) {
+            float actual = bt_mov_val(s, slot, node, BT_INITDEST_MOV_ACTUAL);
+            float len = bt_sqrtf(ox * ox + oy * oy);
+            if (len > 0.0f) { ox = ox / len * actual; oy = oy / len * actual; }
+            else { ox = 0.0f; oy = 0.0f; }
+        }
+        *target = bt_v2(tx + ox, ty + oy); return 1;
+    }
+    case BT_INITBEH_MOV_TARGET_RAND_POS:
+    case BT_INITBEH_MOV_STARGAZER:
+    case BT_INITBEH_MOV_TARGET_RAND_AROUND:
+    case BT_INITBEH_MOV_PATROL_EDGES:
+    case BT_INITBEH_MOV_TARGET_RAND_GOLD:
+        *target = bt_v2(*bt_pool_mvtx(s, inst, node), *bt_pool_mvty(s, inst, node));
+        return 1;
+    default: return 0;
+    }
 }

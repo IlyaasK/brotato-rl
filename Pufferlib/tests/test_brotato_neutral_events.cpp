@@ -384,6 +384,27 @@ int main(void) {
         check(live_proj == 0, "a neutral fires nothing");
     }
 
+    printf("[9] trees never occupy enemy observation slots\n");
+    {
+        fresh(&A, 217u);
+        int enemy = find_kind("anemone");
+        check(bt_spawn_neutral(&A, nk_tree, A.px + 10.0f, A.py) == 1,
+              "place a tree closer than the enemy");
+        check(bt_spawn_kind(&A, enemy, A.px + 80.0f, A.py) == 1,
+              "place a farther enemy");
+        float obs[BT_OBS_SIZE];
+        bt_core_observe(&A, obs);
+        check_near(obs[35], 80.0f / BT_ARENA_W, 1e-6f,
+                   "nearest-enemy position excludes the nearer tree");
+        check_near(obs[67], BT_ENEMY_COUNT_SCALE, 1e-6f,
+                   "enemy count excludes a live tree");
+        int tree = neutral_slot(&A, nk_tree);
+        bt_credit_kill(&A, tree, 0);
+        bt_core_observe(&A, obs);
+        check_near(obs[67], BT_ENEMY_COUNT_SCALE, 1e-6f,
+                   "a dying tree is also excluded from enemy count");
+    }
+
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

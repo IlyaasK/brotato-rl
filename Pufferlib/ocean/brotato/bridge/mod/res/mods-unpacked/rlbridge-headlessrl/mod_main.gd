@@ -130,6 +130,10 @@ var _grants_report := {}
 var _shop_pool_report := {}
 # Determinism probe (BROTATO_RL_ENEMY_DIAG): lazily opened per-run dump file.
 var _enemy_diag_file = null
+# Opt-in raw per-tick enemy positions (BROTATO_RL_ENEMY_BIN): int32 count then
+# count x (x, y) as 32-bit floats, scene-tree order.  The JSON diag prints ~6
+# significant digits, too coarse for float32-ULP physics comparison.
+var _enemy_bin_file = null
 var _enemy_diag_rows := 0
 # ... and the Hurtbox `area_entered` order log (the input the 6-nearest hit
 # resolution of a one-hit projectile actually depends on).
@@ -145,6 +149,7 @@ var _hurt_units_taken_over := 0
 # (scene/2d/cpu_particles_2d.cpp:863-911 draws Math::rand()/Math::randf() per
 # emitted particle, i.e. from the GLOBAL stream the core does not model).
 var _particle_nodes := []
+var _particle_ids := {}
 var _particle_emissions_stopped := 0
 var _particle_frames := 0
 # One-shot record of the render configuration the game actually runs with: the
@@ -161,6 +166,16 @@ var _wave_end_probes := []
 # post-action state the verifier snapshotted, attached to the next row written.
 var _last_shop_row := {}
 var _last_level_up_row := {}
+# Combat frame-skip state (K=1 for parity, K=4 for brotato_fast policies).
+var _combat_frame_skip := 1
+var _combat_skip_rem := 0
+var _combat_held_choice := {}
+var _combat_held_policy := {}
+var _combat_last_wave := -1
+var _fast_eval := false
+var _cached_player = null
+var _cached_ftm = null
+var _pinned_scene_id := -1
 
 
 func _init() -> void:
@@ -232,32 +247,20 @@ func _game_dir_now() -> String:
 func _ready() -> void:
 	if not config["enabled"]:
 		return
-	# Autoload ORDER is what makes the full-unlock forcing possible here:
-	# Godot's main.cpp instantiates EVERY autoload and binds it as a global
-	# constant BEFORE any of them is added to the tree ("defer so references are
-	# all valid on _ready()"), and it adds them in project.godot order.  This
-	# node is a child of ModLoader (autoload #7), so its _ready() runs while
-	# ModLoader enters the tree -- after every autoload object exists (including
-	# DebugService, #25) but before ProgressData (#10) runs its own _ready().
+	_fast_eval = (OS.get_environment("BROTATO_RL_FAST_EVAL") == "1")
 	_force_pre_boot_state()
-	# Every CPUParticles2D, wherever and whenever it is created (weapon scenes per
-	# wave, pools, death/explosion effects), is registered here so its emission can
-	# be suppressed before its own internal process runs (this node is inside
-	# ModLoader, autoload #7, i.e. ahead of every arena node in tree order).
 	var tree := get_tree()
 	if tree != null and not tree.is_connected("node_added", self, "_on_node_added"):
 		tree.connect("node_added", self, "_on_node_added")
 	if tree != null and not tree.is_connected("idle_frame", self, "_on_idle_frame"):
-		# SceneTree::idle() emits idle_frame BEFORE it walks the idle_process_internal
-		# group (scene_tree.cpp:658 vs :666) and before the draw pass, so clearing
-		# `emitting` here lands before CPUParticles2D::_particles_process runs that
-		# frame whatever a gameplay script re-enabled during physics.
 		tree.connect("idle_frame", self, "_on_idle_frame")
 	_register_particles_tree(tree.get_root(), 0)
 	call_deferred("_bootstrap_step")
 
 
 func _on_idle_frame() -> void:
+	if _fast_eval and (_ticks & 15) != 0:
+		return
 	_suppress_particle_emission()
 
 
@@ -498,18 +501,15 @@ func _register_particles_tree(node: Node, depth: int) -> void:
 
 func _register_particle_node(node: Node) -> void:
 	if node is CPUParticles2D or node is Particles2D:
-		if not _particle_nodes.has(node):
+		var nid := node.get_instance_id()
+		if not _particle_ids.has(nid):
+			_particle_ids[nid] = true
 			_particle_nodes.push_back(node)
 			if bool(node.get("emitting")):
 				node.set("emitting", false)
 				_particle_emissions_stopped += 1
 
 
-# Runs before the particles' own internal process in the same frame (the
-# idle_frame signal is emitted ahead of the idle_process_internal group walk and
-# ahead of the draw pass), so an emission a gameplay script just enabled never
-# reaches the emitter, and with `emitting` false _particles_process skips every
-# draw (`if (!emitting) { p.active = false; continue; }` precedes Math::rand()).
 func _suppress_particle_emission() -> void:
 	_particle_frames += 1
 	var alive := []
@@ -521,13 +521,17 @@ func _suppress_particle_emission() -> void:
 			node.set("emitting", false)
 			_particle_emissions_stopped += 1
 	_particle_nodes = alive
+	if _particle_ids.size() > alive.size() * 2 + 64:
+		_particle_ids.clear()
+		for node in alive:
+			_particle_ids[node.get_instance_id()] = true
 
 
 # Everything that MUST be in place before the retail autoloads' _ready() runs,
 # or before the run's first tick.
 func _force_pre_boot_state() -> void:
 	_rng_diag_supported = Engine.has_method("get_math_rand_draw_count")
-	_hurt_order = bool(config.get("order_hurts", true))
+	_hurt_order = bool(config.get("order_hurts", false))
 	# Provenance for engine-level determinism knobs: a `--main-pack` run also
 	# loads `<pack dir>/override.cfg` (project_settings.cpp:387-395), so a run
 	# dir can pin these without rebuilding the pack; record what the engine
@@ -844,6 +848,9 @@ func _bootstrap_step() -> void:
 	# --- trace -------------------------------------------------------------
 	_trace = RLTrace.new()
 	_trace.configure(config["partial"])
+	if str(config.get("obs_bin", "")).empty() == false:
+		if not _trace.open_obs_bin(str(config["obs_bin"])):
+			_fail_boot("obs_bin_open_failed", str(config["obs_bin"]))
 	if not _trace.open_trace(config["trace_path"]):
 		_fail_boot("trace_open_failed", "File.open('%s') error %d" % [config["trace_path"], _trace.open_error])
 		return
@@ -858,8 +865,63 @@ func _bootstrap_step() -> void:
 	# --- optional policy ---------------------------------------------------
 	if config["policy"]:
 		_policy = RLPolicy.new()
-		var policy_load: Dictionary = _policy.load_artifact(config["policy_artifact"])
+		var policy_load: Dictionary = _policy.load_artifact_fast(
+			config["policy_artifact"], str(config.get("policy_so", "")))
 		prints("RLBRIDGE: policy load ->", JSON.print(policy_load))
+		if bool(policy_load["ok"]):
+			# A freshly loaded policy owns two pieces of per-episode state that
+			# load_artifact() does NOT leave in their start condition:
+			#   * the action sampler.  configure() is the only writer of
+			#     action_mode/sample_seed/_rng_state.  Without it `_rng_state`
+			#     stays 0, xorshift32 returns 0 forever and `_sample_action`
+			#     computes u = 0.0, so "sample" mode degenerates to "the first id
+			#     with nonzero softmax mass" instead of drawing from the masked
+			#     softmax.  The seed is the run's resolved seed (RLRun's seed
+			#     block writes a picked seed back into `config` when none was
+			#     given), so the sampler stream is reproducible from the meta.
+			#   * the recurrent hidden state.  brotato_policy.load_artifact()
+			#     sizes `_state` with PoolRealArray.resize(), which on this Linux
+			#     engine build does NOT initialise the elements it grows (the same
+			#     quirk rl_obs.observe works around), so the MinGRU would start
+			#     from whatever the allocation carried -- a different value for
+			#     every run.  reset() is the documented episode-start call
+			#     ("Must be called at episode start / after a terminal").
+			var policy_seed := str(config["seed"])
+			if policy_seed.is_valid_integer():
+				_policy.configure(str(config["action_mode"]), int(policy_seed))
+			else:
+				_policy.configure(str(config["action_mode"]), 0)
+				prints("RLBRIDGE: policy seed missing/not an integer in config; sampler seeded with 0")
+			var policy_port := int(config.get("policy_port", 0))
+			if policy_port > 0:
+				_policy.connect_native(policy_port)
+			_policy.reset()
+			var loaded_obs_size := int(policy_load.get("obs_size", RLObs.OBS_SIZE))
+			if loaded_obs_size == RLObs.FAST_OBS_SIZE:
+				_obs.set_fast_ext(true)
+				_progress.clean_actions = true
+				_progress.action_count = int(policy_load.get("actions", 31))
+			elif loaded_obs_size == RLObs.FAST_V44_OBS_SIZE:
+				var loaded_arch := str(policy_load.get("arch", ""))
+				if loaded_arch == "brotato_fast_v45" or loaded_arch == "brotato_fast_v46":
+					_obs.set_fast_v45(true)
+				else:
+					_obs.set_fast_v44(true)
+				_progress.clean_actions = true
+				_progress.action_count = int(policy_load.get("actions", 35))
+			var cfg_skip := int(config.get("combat_frame_skip", 0))
+			if cfg_skip > 0:
+				_combat_frame_skip = cfg_skip
+			else:
+				_combat_frame_skip = max(1, int(policy_load.get("combat_frame_skip", 1)))
+			_combat_skip_rem = 0
+			_combat_held_choice = {}
+			_combat_held_policy = {}
+			prints("RLBRIDGE: policy harness armed -> action_mode =",
+				str(config["action_mode"]), "| sampler seed =", policy_seed,
+				"| obs_size =", int(policy_load.get("obs_size", RLObs.OBS_SIZE)),
+				"| combat_frame_skip =", _combat_frame_skip,
+				"| recurrent state zeroed")
 		if not policy_load["ok"]:
 			if _policy_mode():
 				_fail_boot("policy_load_failed",
@@ -980,11 +1042,31 @@ func _physics_process(_delta: float) -> void:
 	var in_arena := scene_name == ARENA_SCENE_HINT
 	var is_shop := scene_name == SHOP_SCENE_HINT
 	# Floating text / its sound picks are effect-only global-RNG sites the core
-	# does not model; pin the live manager every tick (a wave teardown can clear
-	# it) so display() returns before drawing.
+	# does not model; pin once per scene instance (under _fast_eval) so we do not
+	# re-query scene nodes 32K times per episode.
 	if in_arena or is_shop:
-		_pin_floating_text(scene)
-	var player = RLTrace.find_player(tree) if in_arena else null
+		var sid: int = int(scene.get_instance_id())
+		if sid != _pinned_scene_id or _cached_ftm == null or not is_instance_valid(_cached_ftm):
+			_pin_floating_text(scene)
+			_pinned_scene_id = sid
+			_cached_ftm = scene.get("_floating_text_manager")
+			if _cached_ftm == null:
+				_cached_ftm = scene.find_node("FloatingTextManager*", true, false)
+		elif _cached_ftm.get("current_nb_of_texts") != null:
+			_cached_ftm.current_nb_of_texts = 101
+	var player = null
+	if in_arena:
+		if _cached_player != null and is_instance_valid(_cached_player) and _cached_player.is_inside_tree():
+			player = _cached_player
+		else:
+			var p_arr = scene.get("_players")
+			if typeof(p_arr) == TYPE_ARRAY and p_arr.size() > 0 and p_arr[0] != null and is_instance_valid(p_arr[0]):
+				player = p_arr[0]
+			else:
+				player = RLTrace.find_player(tree)
+			_cached_player = player
+	else:
+		_cached_player = null
 	if player != null:
 		_last_position = player.global_position
 		_player_seen = true
@@ -1031,16 +1113,18 @@ func _physics_process(_delta: float) -> void:
 			_arena_loaded_tick = _ticks
 			prints("RLBRIDGE: arena scene active at tick", _ticks)
 			_probe_viewport(scene)
-		_probe_wave_end(scene, scene.get_node_or_null("WaveTimer"), player)
+		if not _fast_eval:
+			_probe_wave_end(scene, scene.get_node_or_null("WaveTimer"), player)
 		_arena_ticks += 1
 		_phase_counts["combat"] += 1
-		if _arena_ticks == 1 or _arena_ticks % 60 == 0:
+		var log_iv := 600 if _fast_eval else 60
+		if _arena_ticks == 1 or _arena_ticks % log_iv == 0:
 			_log_arena(scene)
 	elif _arena_loaded_tick >= 0 and not in_arena:
 		# Neither arena nor shop: the run ended (death/victory) or an unexpected
 		# scene loaded.  Give it a window, then stop with a reason.
 		_out_of_scene_ticks += 1
-		if _out_of_scene_ticks > 300:
+		if _out_of_scene_ticks > (10 if _fast_eval else 300):
 			_finish("unexpected_scene")
 			return
 	elif _arena_loaded_tick < 0 and _ticks > 900:
@@ -1053,28 +1137,52 @@ func _physics_process(_delta: float) -> void:
 			_finish("tick_budget")
 		return
 
-	# --- combat: one observation, used for the policy input and the record ---
-	# At the start of this tick the state is post-step (step_index), so this is
-	# obs[step_index].
+	# --- combat: skip full obs build on held K=4 sub-ticks unless sampling ---
 	var step_index := _ticks - 1
 	var wave_timer = scene.get_node_or_null("WaveTimer")
-	var observed: Dictionary = _obs.observe(tree, player, PHASE_COMBAT, wave_timer, _last_position)
-	var obs: PoolRealArray = observed["obs"]
-	if not str(config.get("enemy_diag", "")).empty():
+	var cur_wave := int(RunData.current_wave)
+	if cur_wave != _combat_last_wave:
+		_combat_last_wave = cur_wave
+		_combat_skip_rem = 0
+	var need_sample := (step_index % int(config["sample_every"]) == 0)
+	var hold_subtick := (_combat_frame_skip > 1 and _combat_skip_rem > 0 and not _combat_held_choice.empty())
+	var need_enemy_diag := not str(config.get("enemy_diag", "")).empty()
+
+	# Fast-path for held K=4 sub-ticks when no trace row or diag is scheduled:
+	# Input actions remain pressed in Godot's Input singleton, so zero GDScript work is needed!
+	if _fast_eval and hold_subtick and not need_sample and not need_enemy_diag:
+		_combat_skip_rem -= 1
+		if _ticks >= int(config["max_ticks"]):
+			_finish("tick_budget")
+		return
+
+	var observed: Dictionary = {}
+	var obs := PoolRealArray()
+	if not hold_subtick or need_sample:
+		observed = _obs.observe(tree, player, PHASE_COMBAT, wave_timer, _last_position)
+		obs = observed["obs"]
+	if need_enemy_diag:
 		_enemy_diag_row(step_index, tree, player)
 
-	# One verification path for every mechanism: the player's own _current_movement
-	# (what Unit.get_movement() returns from its movement behavior) must equal the
-	# direction requested for the step that just completed.
 	var verify: Dictionary = {}
 	if _pending_action_valid:
 		verify = _inject.verify(player)
 
-	# policy, then choose and inject the action for the next step
 	var policy_result: Dictionary = {}
-	if _policy != null:
-		policy_result = _policy.step(obs)
-	var choice: Dictionary = _inject.choose_action(step_index, _policy, policy_result)
+	var choice: Dictionary = {}
+	if hold_subtick:
+		_combat_skip_rem -= 1
+		choice = _combat_held_choice
+		policy_result = _combat_held_policy
+	else:
+		if _policy != null:
+			var cmask: PoolByteArray = _progress.live_action_mask(PHASE_COMBAT, scene) if _progress.clean_actions else PoolByteArray()
+			policy_result = _policy.step(obs, cmask)
+		choice = _inject.choose_action(step_index, _policy, policy_result)
+		if _combat_frame_skip > 1:
+			_combat_skip_rem = _combat_frame_skip - 1
+			_combat_held_choice = choice
+			_combat_held_policy = policy_result
 	if _policy_mode() and str(choice["source"]) != "policy":
 		_fail_policy(step_index, str(choice.get("reason", "policy did not produce an action")))
 		return
@@ -1087,7 +1195,7 @@ func _physics_process(_delta: float) -> void:
 	_pending_action_valid = true
 	_inject.apply_input(int(choice["action"]))
 
-	if step_index % int(config["sample_every"]) == 0:
+	if need_sample:
 		_write_row(step_index, observed, action, applied, choice, policy_result, scene_name, wave_timer, false)
 
 	if _ticks >= int(config["max_ticks"]):
@@ -1098,21 +1206,38 @@ func _physics_process(_delta: float) -> void:
 # Progression drivers (shop / level-up)
 # ---------------------------------------------------------------------------
 
+var _shop_delay_waits := 0
+var _lvl_delay_waits := 0
+
+
 func _drive_shop(scene, step_index: int) -> void:
+	_combat_skip_rem = 0
 	var tree := get_tree()
 	var wave_timer = scene.get_node_or_null("WaveTimer")
+	if _progress.clean_actions and scene != null and scene.has_method("_get_shop_items_container"):
+		var scont = scene._get_shop_items_container(0)
+		if scont != null and is_instance_valid(scont) and typeof(scont.get("_is_delay_active")) == TYPE_BOOL and bool(scont.get("_is_delay_active")) and _shop_delay_waits < 30:
+			_shop_delay_waits += 1
+			_inject.set_action(0)
+			_inject.apply_input(0)
+			_pending_action_valid = true
+			if _ticks >= int(config["max_ticks"]):
+				_finish("tick_budget")
+			return
+	_shop_delay_waits = 0
 	# Pre-action observation: this is what the ACTION CHOICE sees (a real player
 	# sees the shop frame, presses, and the effect shows up in the NEXT frame's
 	# observation), and a skip must not make the choice describe the arena it
 	# just switched to.  The shop scene has no Player node, so the last real
 	# arena position is carried (position_carried=1).
 	var observed: Dictionary = _obs.observe(tree, RLTrace.find_player(tree), PHASE_SHOP, wave_timer, _last_position)
-	var choice := _progression_action(step_index, "shop", observed["obs"])
+	var choice := _progression_action(step_index, "shop", observed["obs"], scene)
 	if _policy_mode() and str(choice["source"]) != "policy":
 		_fail_policy(step_index, "shop: " + str(choice.get("reason", "policy did not produce an action")))
 		return
 	var snapshot: Dictionary = _progress.shop_snapshot(scene, SHOP_SCENE_HINT)
 	var result: Dictionary = _progress.shop_action(scene, int(choice["action"]))
+	_obs.on_shop_step()
 	var verify := {"applied": 0, "error": str(result.get("error", ""))}
 	if bool(result.get("ok", false)):
 		verify = _progress.verify_shop(scene, str(result["kind"]), snapshot, str(scene.name))
@@ -1151,12 +1276,24 @@ func _drive_shop(scene, step_index: int) -> void:
 
 
 func _drive_level_up(scene, player, step_index: int) -> void:
+	_combat_skip_rem = 0
 	var ui = scene.get("_upgrades_ui")
 	var wave_timer = scene.get_node_or_null("WaveTimer")
+	if _progress.clean_actions and ui != null and is_instance_valid(ui) and ui.has_method("_get_player_container"):
+		var lcont = ui._get_player_container(0)
+		if lcont != null and is_instance_valid(lcont) and typeof(lcont.get("_button_pressed")) == TYPE_BOOL and bool(lcont.get("_button_pressed")) and _lvl_delay_waits < 30:
+			_lvl_delay_waits += 1
+			_inject.set_action(0)
+			_inject.apply_input(0)
+			_pending_action_valid = true
+			if _ticks >= int(config["max_ticks"]):
+				_finish("tick_budget")
+			return
+	_lvl_delay_waits = 0
 	# Pre-action observation with the live player, so player stats come from the
 	# entity/RunData and not from a post-action re-query.
 	var observed: Dictionary = _obs.observe(get_tree(), player, PHASE_LEVEL_UP, wave_timer, player.global_position)
-	var choice := _progression_action(step_index, "level_up", observed["obs"])
+	var choice := _progression_action(step_index, "level_up", observed["obs"], scene)
 	if _policy_mode() and str(choice["source"]) != "policy":
 		_fail_policy(step_index, "level_up: " + str(choice.get("reason", "policy did not produce an action")))
 		return
@@ -1191,7 +1328,7 @@ func _drive_level_up(scene, player, step_index: int) -> void:
 
 # Policy's choice when it is valid for the phase, otherwise the deterministic
 # scripted one; the source and any rejection reason are recorded per row.
-func _progression_action(step_index: int, phase_kind: String, obs: PoolRealArray) -> Dictionary:
+func _progression_action(step_index: int, phase_kind: String, obs: PoolRealArray, scene = null) -> Dictionary:
 	var scripted := 0
 	# The id's provenance is what the row must report: an id taken from the action
 	# stream is source "file" exactly like a combat frame from the same stream.
@@ -1234,20 +1371,21 @@ func _progression_action(step_index: int, phase_kind: String, obs: PoolRealArray
 	# The caller passes the observation it already built (pre-action, with the live
 	# player when the arena is active) so the policy consumes exactly the vector the
 	# row records - never a post-action re-query that could land in another phase.
-	var policy_result: Dictionary = _policy.step(obs)
+	var pmask := PoolByteArray()
+	if _progress.clean_actions:
+		pmask = _progress.live_action_mask(PHASE_SHOP if phase_kind == "shop" else PHASE_LEVEL_UP, scene)
+	var policy_result: Dictionary = _policy.step(obs, pmask)
 	if bool(policy_result.get("ok", false)):
 		var proposed := int(policy_result["action"])
-		# Declared contract per phase: level-up 0-3 choose that offer; shop 0-3 buy
-		# that slot, 4 reroll, 8 skip, 9-14 recycle weapon slot, 15-20 combine
-		# weapon slot.  Anything else is invalid and falls back.
-		# v4 phase-factored gate (brotato_state.h BT_ACTIONS = 31) -- keep it equal
-		# to the contract's sets (state_contract.json action.table) so a policy
-		# action is never admitted without a driver and never rejected with one:
-		#   combat    0..8            movement
-		#   shop      0..4, 8..28     buy/reroll/go/recycle/combine/lock/ban
-		#   level-up  0..4, 29..30    choose/reroll, crate take/recycle
 		var valid: bool
-		if phase_kind == "level_up":
+		if _progress.clean_actions:
+			if phase_kind == "level_up":
+				valid = proposed == 13 or (proposed >= 25 and proposed <= 30)
+			elif phase_kind == "shop":
+				valid = (proposed >= 9 and proposed <= 24) or (proposed >= 31 and proposed <= 34)
+			else:
+				valid = proposed >= 0 and proposed <= 8
+		elif phase_kind == "level_up":
 			valid = (proposed >= 0 and proposed <= 4) or proposed == 29 or proposed == 30
 		elif phase_kind == "shop":
 			valid = (proposed >= 0 and proposed <= 4) or (proposed >= 8 and proposed <= 28)
@@ -1301,7 +1439,140 @@ func _movement_diagnostics(player) -> Dictionary:
 # AnimationPlayer's playback_speed (the only thing that can shorten a death
 # window) and `behaviors` names the writer that can still fire on a dead node
 # (a charging behavior's `_unlock_move_timer` timeout).
+
+# The weapon's Hitbox is $Sprite/Hitbox (weapon.gd:63); enable()/disable() flip
+# its CollisionShape2D's `disabled` with set_deferred (overlap/hitbox.gd:105-110).
+# Diagnostic only.
+func hitbox_shape_disabled(weapon):
+	var hb = weapon.get("_hitbox")
+	if hb == null:
+		return null
+	var col = hb.get("_collision")
+	if col == null:
+		return null
+	return col.disabled
+
+# The Hitbox's own world frame and shape, so the core's animated hitbox rect can
+# be compared with the game's rather than inferred from damage frames.
+# Diagnostic only.
+func hitbox_geometry(weapon):
+	var hb = weapon.get("_hitbox")
+	if hb == null:
+		return null
+	var col = hb.get("_collision")
+	var gp: Vector2 = hb.global_position
+	var out = {
+		"hb_gp": [gp.x, gp.y],
+		"hb_rot": hb.global_rotation,
+		"weapon_rot": weapon.rotation,
+		"coll_local": [col.position.x, col.position.y] if col != null else null,
+	}
+	if col != null and col.shape != null:
+		out["shape_type"] = col.shape.get_class()
+		if col.shape is RectangleShape2D:
+			out["extents"] = [col.shape.extents.x, col.shape.extents.y]
+		elif col.shape is CircleShape2D:
+			out["radius"] = col.shape.radius
+	return out
+
+func _material_diag_row(step_index: int, tree, player) -> void:
+	if step_index < 240 or step_index > 300:
+		return
+	var path := str(config.get("enemy_diag", ""))
+	if path.empty():
+		return
+	var cpath := path + ".materials"
+	var f := File.new()
+	var mode := File.READ_WRITE if f.file_exists(cpath) else File.WRITE
+	if f.open(cpath, mode) != OK:
+		return
+	if mode == File.READ_WRITE:
+		f.seek_end()
+	var ppos: Vector2 = player.global_position if player != null and is_instance_valid(player) else Vector2.ZERO
+	var rows := []
+	var stack := [tree.get_root()]
+	while not stack.empty():
+		var n = stack.pop_back()
+		if n == null or not is_instance_valid(n):
+			continue
+		for c in n.get_children():
+			stack.push_back(c)
+		if n.get("push_back_destination") == null:
+			continue
+		if not n.visible:
+			continue
+		var pos: Vector2 = n.global_position
+		if ppos != Vector2.ZERO and pos.distance_to(ppos) > 400.0:
+			continue
+		var dest = n.get("push_back_destination")
+		rows.push_back({"rot": n.rotation, "name": str(n.name), "class": str(n.get_class()), "pos": [pos.x, pos.y],
+			"monitorable": n.get("monitorable"),
+			"push_back": n.get("push_back"),
+			"dest": [dest.x, dest.y] if dest != null else null,
+			"idle": n.get("idle_time_after_pushed_back"),
+			"speed": n.get("_current_speed"),
+			"attracted_by": str(n.get("attracted_by"))})
+	f.store_line(JSON.print({"tick": step_index, "near": rows}))
+	f.close()
+
+
+func _contact_diag_row(step_index: int, tree, player) -> void:
+	if step_index < 596 or step_index > 618:
+		return
+	var path := str(config.get("enemy_diag", ""))
+	prints("RLBRIDGE: contact probe enter", step_index, "enemy_diag=", path)
+	if path.empty():
+		return
+	var cpath := path + ".contacts"
+	var f := File.new()
+	var mode := File.READ_WRITE if f.file_exists(cpath) else File.WRITE
+	var operr := f.open(cpath, mode)
+	if operr != OK:
+		printerr("RLBRIDGE: contact probe cannot open ", cpath, " mode=", mode, " err=", operr)
+		return
+	if mode == File.READ_WRITE:
+		f.seek_end()
+	var enemies: Array = []
+	_obs._collect(tree.get_root(), "enemy", enemies, 0)
+	var rows := []
+	var ppos: Vector2 = player.global_position if player != null and is_instance_valid(player) else Vector2.ZERO
+	for i in range(enemies.size()):
+		var e = enemies[i]
+		if not is_instance_valid(e):
+			continue
+		var pos: Vector2 = e.global_position
+		if ppos != Vector2.ZERO and pos.distance_to(ppos) > 90.0:
+			continue
+		var colliding := []
+		if e.has_method("get_colliding_bodies"):
+			for b in e.get_colliding_bodies():
+				if is_instance_valid(b):
+					colliding.push_back(str(b.name))
+		var shp := {}
+		var cs = e.get_node_or_null("CollisionShape2D")
+		if cs == null:
+			for c in e.get_children():
+				if c.get_class() == "CollisionShape2D":
+					cs = c
+					break
+		if cs != null:
+			var sh = cs.get("shape")
+			if sh != null:
+				shp = {"class": str(sh.get_class()), "path": str(cs.get_path()),
+					"radius": str(sh.get("radius")), "height": str(sh.get("height")),
+					"extents": str(sh.get("extents")), "pos": [cs.position.x, cs.position.y]}
+			else:
+				shp = {"class": "<null shape>", "path": str(cs.get_path())}
+		rows.push_back({"i": i, "name": str(e.name), "pos": [pos.x, pos.y],
+			"vel": [e.linear_velocity.x, e.linear_velocity.y],
+			"sleeping": e.sleeping, "can_sleep": e.can_sleep, "colliding": colliding, "shape": shp})
+	f.store_line(JSON.print({"tick": step_index, "near": rows}))
+	f.close()
+
+
 func _enemy_diag_row(step_index: int, tree, player) -> void:
+	_contact_diag_row(step_index, tree, player)
+	_material_diag_row(step_index, tree, player)
 	if _enemy_diag_file == null:
 		var path := str(config.get("enemy_diag", ""))
 		var f := File.new()
@@ -1345,6 +1616,9 @@ func _enemy_diag_row(step_index: int, tree, player) -> void:
 		var idle_raw = e.get("_idle_playback_speed")
 		if typeof(idle_raw) == TYPE_REAL or typeof(idle_raw) == TYPE_INT:
 			idle_speed = float(idle_raw)
+		var command: Vector2 = e.get("_integrate_forces_velocity")
+		var body_velocity: Vector2 = e.linear_velocity
+		var knockback: Vector2 = e.get("knockback_vector")
 		entries.push_back([
 			i, e.get_instance_id(), str(e.name), e.get_index(),
 			str(parent.name) if parent != null else "<none>",
@@ -1358,13 +1632,98 @@ func _enemy_diag_row(step_index: int, tree, player) -> void:
 			1 if bool(e.get("_can_move")) else 0,
 			1 if bool(e.get("_move_locked")) else 0,
 			1 if bool(e.get("_pending_die")) else 0,
-			_enemy_diag_behavior_view(e)])
+			_enemy_diag_behavior_view(e),
+			{"command": [command.x, command.y],
+			 "body_velocity": [body_velocity.x, body_velocity.y],
+			 "knockback": [knockback.x, knockback.y],
+			 "speed": e.current_stats.speed,
+			 "speed_rand": e.get("_speed_rand_value"),
+			 "bonus_speed": e.get("bonus_speed"),
+			 "decaying_bonus_speed": e.get("decaying_bonus_speed")}])
+	# Read-only pickup evidence: keep exact item transforms and lifecycle state.
+	var materials := []
+	var scene = tree.current_scene
+	var golds = scene.get("_active_golds") if scene != null else null
+	if typeof(golds) == TYPE_ARRAY:
+		for gold in golds:
+			if gold == null or not is_instance_valid(gold):
+				continue
+			var target = gold.attracted_by
+			materials.push_back({
+				"id": gold.get_instance_id(), "x": gold.global_position.x,
+				"y": gold.global_position.y, "rotation": gold.global_rotation,
+				"scale": [gold.global_scale.x, gold.global_scale.y],
+				"monitorable": gold.monitorable, "push_back": gold.push_back,
+				"idle": gold.idle_time_after_pushed_back, "speed": gold._current_speed,
+				"target": target.get_instance_id() if is_instance_valid(target) else -1,
+				"value": gold.value})
+	var weapons := []
+	for weapon in player.current_weapons:
+		if not is_instance_valid(weapon):
+			continue
+		# Decision inputs for should_shoot(): what the WEAPON measured this frame.
+		# `_current_target` is refreshed every frame by get_direction_and_calculate_target
+		# (weapon.gd:243-254) and holds [node, distance]; the distance is measured
+		# from the weapon's own global_position to the target's Node position.
+		var tgt = weapon.get("_current_target")
+		var tgt_valid := false
+		var tgt_dist := -1.0
+		var tgt_pos := [0.0, 0.0]
+		if typeof(tgt) == TYPE_ARRAY and tgt.size() > 0:
+			if is_instance_valid(tgt[0]):
+				tgt_valid = true
+				tgt_dist = tgt[1]
+				tgt_pos = [tgt[0].global_position.x, tgt[0].global_position.y]
+		weapons.push_back({
+			"cooldown": weapon.get("_current_cooldown"),
+			"shooting": weapon.get("_is_shooting"),
+			"shots": weapon.get("_nb_shots_taken"),
+			"recoil_duration": weapon.current_stats.recoil_duration,
+			"sprite_position": [weapon.sprite.position.x, weapon.sprite.position.y],
+			"sprite_rotation": weapon.sprite.rotation,
+			"tween_active": weapon.tween.is_active(),
+			"tween_runtime": weapon.tween.get_runtime(),
+			"global_position": [weapon.global_position.x, weapon.global_position.y],
+			"max_range": weapon.current_stats.max_range,
+			"min_range": weapon.current_stats.min_range,
+			"targets_in_range": weapon.get("_targets_in_range").size() if typeof(weapon.get("_targets_in_range")) == TYPE_ARRAY else -1,
+			"target_valid": tgt_valid, "target_dist": tgt_dist, "target_pos": tgt_pos,
+			# enable_hitbox/disable_hitbox are `_collision.set_deferred("disabled", …)`
+			# on the Hitbox's CollisionShape2D (overlap/hitbox.gd:105-110), so this
+			# flag is the game's own record of when the swing's hitbox is actually
+			# live -- it discriminates a window difference from a one-frame
+			# difference in when an overlap turns into damage.
+			"hitbox_disabled": hitbox_shape_disabled(weapon),
+			"hitbox": hitbox_geometry(weapon),
+			"weapon_name": weapon.name,
+			"weapon_class": weapon.get_class(),
+			"weapon_script": weapon.get_script().resource_path if weapon.get_script() != null else null,
+			"hitbox_present": weapon.get("_hitbox") != null,
+			"player_movement": [player.get("_current_movement").x, player.get("_current_movement").y]})
+	if str(config.get("enemy_bin", "")) != "":
+		if _enemy_bin_file == null:
+			var bf := File.new()
+			if bf.open(str(config["enemy_bin"]), File.WRITE) != OK:
+				config["enemy_bin"] = ""
+			else:
+				_enemy_bin_file = bf
+		if _enemy_bin_file != null:
+			var live := []
+			for en in enemies:
+				if is_instance_valid(en):
+					live.push_back(en)
+			_enemy_bin_file.store_32(live.size())
+			for en in live:
+				var bp: Vector2 = en.global_position
+				_enemy_bin_file.store_float(bp.x)
+				_enemy_bin_file.store_float(bp.y)
 	_enemy_diag_file.store_line(JSON.print({
 		"tick": step_index,
 		"physics_frames": int(Engine.get_physics_frames()),
 		"idle_frames": int(Engine.get_idle_frames()),
 		"px": player.global_position.x, "py": player.global_position.y,
-		"n": entries.size(), "enemies": entries}))
+		"n": entries.size(), "enemies": entries, "materials": materials,
+		"weapons": weapons}))
 	_enemy_diag_rows += 1
 
 
@@ -1498,7 +1857,7 @@ func _build_record(step_index: int, observed: Dictionary, action: int, applied: 
 	# tests/brotato_core_trace.cpp output).  Absent when no artifact with mask
 	# metadata is loaded -- the bridge then has no mask of its own to report.
 	if _policy != null and _policy.loaded and not obs.empty():
-		var own_mask: PoolByteArray = _policy.legal_mask_for(obs)
+		var own_mask: PoolByteArray = _progress.live_action_mask(int(observed["phase"]), get_tree().current_scene) if _progress.clean_actions else _policy.legal_mask_for(obs)
 		if not own_mask.empty():
 			record["mask"] = Array(own_mask)
 	if bool(config["rng_diag"]) and _rng_diag_supported:

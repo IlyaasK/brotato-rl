@@ -318,9 +318,12 @@ static int host_hint_equivalence(void) {
             BtState A = st[i], B;
             gc_seed_projectiles_host(&A);
             B = A;
+            float ra = 0.0f, rb = 0.0f;
+            // Match the cooperative schedule: a queued bounce changes the
+            // movement used to derive this frame's candidate lower bounds.
+            (void)bt_wproj_flush_hits(&B, &rb);
             for (int q = 0; q < BT_MAX_WPROJ; q++) if (B.wproj.p[q].alive) lw++;
             for (int q = 0; q < BT_MAX_WPROJ; q++) hint[q] = btf_combat_wproj_first_hit(&B, q);
-            float ra = 0.0f, rb = 0.0f;
             (void)bt_wproj_step(&A, &ra);
             (void)bt_wproj_step_hint(&B, &rb, hint.data());
             if (ra != rb || std::memcmp(&A, &B, sizeof(BtState)) != 0) bad++;

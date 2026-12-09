@@ -27,6 +27,21 @@
  */
 #pragma once
 
+/* The garden's shoot animation waits (see brotato_structures.h's garden tick).
+ * turret.gd:110-121 sets _is_shooting and starts "shoot" on the first
+ * _physics_process after the structure is instantiated; the animation's method
+ * frame calls shoot() (the sound + the wanted_to_spawn_fruit signal), and only
+ * turret.gd:155-157 _on_AnimationPlayer_animation_finished rolls
+ * _cooldown = _get_next_cooldown().  This core models no animation for any
+ * turret, so both waits are constants measured against the oracle: on
+ * v5_demon_s1 the game's garden becomes a live pet at tick 1974 and its fruit
+ * draws (sound + tier pick + dist + destination = 11 draws) land at tick 1987 --
+ * 13 frames later.  The roll then draws 3 more after the 0.1 s (6 frame)
+ * animation tail, i.e. outside the 1990-row window. */
+#define BT_GARDEN_SHOOT_DELAY (13.0f / 60.0f)
+#define BT_GARDEN_ANIM_TAIL   (6.0f / 60.0f)
+
+
 #include "brotato_rng.h"
 #include "brotato_cuda_layout.h"
 
@@ -157,7 +172,9 @@ typedef struct { unsigned short kind; unsigned short row; unsigned char neutral,
  * `bclass` is the EntityType branch entity_birth.gd takes: 0 = ENEMY/BOSS/
  * NEUTRAL (player-overlap restart, enemy/neutral spawn), 1 = STRUCTURE, 2 = PET
  * (never restarted; activates through bt_spawn_summon_row). For 1/2 `row` is the
- * effect row and `kind` the summon_fx[] instance (0xFFFF = runtime spawn). */
+ * effect row and `kind` the summon_fx[] instance (0xFFFF = runtime spawn).
+ * active: 1 = counting, 2 = ready for deferred birth, 3 = attached during the
+ * current process-group walk and therefore not visited until its next walk. */
 typedef struct { unsigned short kind; unsigned short row; unsigned char neutral, is_boss, active, bclass; short src, charmed_by; float x, y, timer; } BtBirth;
 
 /* One owned structure/pet effect INSTANCE. The source appends one instance per
@@ -277,11 +294,18 @@ BT_HD static inline int bt_geom_index(int kind) {
 /* The live-enemy-count OBSERVATION feature keeps its historical 1/100 scale
  * (the authored cap), NOT 1/BT_MAX, so a later pool-bound raise cannot silently
  * rescale it; today the two are bit-identical. */
+/* Decode-only constant (the observation writers divide by 100.0f exactly;
+ * the tests decode a stored obs back to a count with this reciprocal). */
 #define BT_ENEMY_COUNT_SCALE (1.0f / 100.0f)
 /* BT_MAX target bits per healer for the BoostZone membership (healer.gd heals
  * on body_entered, so the core retains the overlap set to detect an entry). */
 #define BT_HEAL_BYTES ((BT_MAX + 7) / 8)
 #define BT_SLOTS 6
+/* Pending deferred weapon-hit deliveries (BtState.mhit_*).  A single frame
+ * cannot produce more than a handful of NEW overlaps, but a wide sweep can
+ * touch many enemies at once; 64 covers that with room to spare, and the
+ * overflow path applies the hit immediately instead of dropping it. */
+#define BT_MELEE_MHIT_MAX 64
 /* Discrete one-head action space. Ids are PHASE-FACTORED (the same id means
  * different things in the combat / shop / level-up / crate contexts) and the
  * env publishes a per-phase mask through Agent.action_mask (bt_action_mask
@@ -367,6 +391,7 @@ BT_HD static inline int bt_geom_index(int kind) {
  * so the env steps at the same rate: every timed constant (i-frames, attack
  * cooldowns, regen period, wave durations) lands on the same frame count. */
 #define BT_DT (1.0f / 60.0f)
+
 
 #define BT_BASE_HP 10.0f     /* PlayerRunData.DEFAULT_MAX_HP */
 #define BT_BULL_HP 20.0f     /* bull_effect_1: stat_max_hp +20        -> 30 total */
@@ -574,6 +599,7 @@ struct BtReward {
     float items;            /* fallback weight for every BT_RW_ITEM_IDX row */
     float pivot;            /* owned pivot-weapon credit, weighted by tier */
     float wave_scale;       /* 0 = off; extra R_WAVE multiplier past the campaign */
+    float wave;             /* per-wave completion reward; 0 = historical R_WAVE base */
     float item_w[BT_RW_NITEMS];
     unsigned short pivot_family[BT_RW_NPIVOT];  /* BT_WEAPONS family row, 0xFFFF = unset */
     int late_wave;          /* wave the materials term starts paying from */
@@ -723,6 +749,51 @@ typedef struct BtState {
     float wpn_melee_back_dur[BT_SLOTS], wpn_melee_recoil_dur[BT_SLOTS];
     float wpn_melee_recoil[BT_SLOTS], wpn_melee_maxrange[BT_SLOTS];
     float wpn_melee_atkdist[BT_SLOTS], wpn_melee_rot[BT_SLOTS], wpn_melee_tdist[BT_SLOTS];
+    /* Deferred melee hitbox scan.  The engine's Hitbox is an Area2D whose
+     * overlap is reported by the physics server one frame after the state it is
+     * tested against: Physics2DServer forms the pair as it steps (the transforms
+     * registered at the END of the previous frame) and physics_process's
+     * `area_entered` (overlap/hitbox.gd:105-110 flips CollisionShape2D.disabled
+     * with set_deferred) lands a frame later again.  MEASURED on the pinned
+     * engine (`nv_tmp/knight_diag/rng2_enemy_diag.events` vs the same trace
+     * replayed through the core): the engine's first overlap with the Knight's
+     * first swing is row 182 while the geometry - our rect equals the engine's
+     * row-181 sprite pose, and the enemy's hurtbox centre is bit-identical at
+     * (1234.857056, 977.443909) - is already true on row 181, and with the scan
+     * run against the previous frame's rect AND the previous frame's enemy body
+     * positions the event rows become 182, 262: exact matches for the first two
+     * swings.  So the pose is stored by bt_melee_step on the frame that renders
+     * it and the overlap scan runs at the FRONT of the next frame, where the
+     * enemy bodies still hold that frame's positions (the enemy pass has not run
+     * yet) - no per-enemy storage and no extra copying. */
+    float wpn_melee_scan_cx[BT_SLOTS], wpn_melee_scan_cy[BT_SLOTS];
+    float wpn_melee_scan_ang[BT_SLOTS];
+    float wpn_melee_scan_ox[BT_SLOTS], wpn_melee_scan_oy[BT_SLOTS];
+    float wpn_melee_scan_phi[BT_SLOTS];
+    unsigned char wpn_melee_scan_pend[BT_SLOTS];
+    /* The swing's accuracy spread, drawn ONCE at the swing's flush
+     * (weapon.gd:344-346 update_current_spread -> _current_shoot_spread) and
+     * then constant for the whole swing.  weapon.gd:182 sets `rotation` EVERY
+     * frame from get_direction_and_calculate_target() (:243-262), which during a
+     * swing with a valid target returns the LIVE direction plus this spread --
+     * so the rotation is not frozen at the swing start.  Measured: the retail
+     * Knight's weapon rotates 1.60339 -> 1.63940 -> 1.63774 rad across three
+     * frames of one thrust while the core held 1.37237, and the aim difference
+     * is what made the core miss an enemy the game hit. */
+    float wpn_melee_spread[BT_SLOTS];
+    /* Source-object uid of `wpn_melee_target` captured at the swing start: the
+     * swing keeps turning toward that NODE even after it dies (weapon.gd:256-258
+     * only checks is_instance_valid), so the uid -- not the slot -- decides
+     * whether the target is still the same object. */
+    unsigned int wpn_melee_target_uid[BT_SLOTS];
+    /* weapon.gd:359 `_hitbox.set_knockback(Vector2(cos(rotation), sin(rotation)),
+     * ...)` runs in shoot(), so the hitbox's knockback direction is the weapon
+     * rotation AT THE SHOT -- it does NOT follow the per-frame re-aim the swing
+     * itself uses (unit.gd:281 then mixes it 0.2/0.8 with the player->victim
+     * direction).  Measured: retail Knight swing at row 172 has rotation
+     * 1.37237 rad (78.6 deg); the corpse it kills at row 183 drifts at 90.53
+     * deg, which is exactly 0.2*(78.6) + 0.8*(player->victim 93.48). */
+    float wpn_melee_shoot_dir[BT_SLOTS];
     unsigned short wpn_melee_target[BT_SLOTS], wpn_melee_shots[BT_SLOTS];
     /* Per-swing per-target gate keyed by the source-OBJECT identity
      * (bt_object_uid), not the reusable live slot: a weapon.gd ignored_objects
@@ -730,6 +801,24 @@ typedef struct BtState {
      * / 32) arena bound; the melee step clears the whole per-slot set when a
      * swing begins, a safe per-swing bounded clear. */
     unsigned int wpn_melee_attack_id[BT_SLOTS], wpn_melee_hit[BT_SLOTS][BT_WPROJ_OBJECT_WORDS];
+    /* Pending weapon-hit deliveries.  unit.gd:610-611 connects each Hurtbox's
+     * `area_entered` to a function that `call_deferred`s the real handler, and
+     * Godot's flush runs at a frame boundary, so an overlap detected in frame N
+     * damages in frame N+1 -- measured on the retail Knight capture with the
+     * game's own geometry: at tick 182 its logged hitbox rect (centre
+     * (1241.411, 876.213), rot 93.70 deg, half-extents (112, 32)) already
+     * contained the target's hurt centre (local (94.23, 0.20)) and the damage
+     * still landed at 183, which is exactly the frame the core was ahead by.
+     * Entries are [object uid, weapon slot, detection tick] and the flush drains
+     * the ones whose stamp is older than the current tick, so the hit keeps its
+     * place AFTER that frame's deferred hurt handler and BEFORE that frame's
+     * shot draws, as the source's single MessageQueue does.  Keyed on the object
+     * uid because a recycled slot is a different unit.  Overflow applies the hit
+     * immediately (bounded, documented) rather than dropping it. */
+    unsigned short mhit_uid[BT_MELEE_MHIT_MAX];
+    unsigned char mhit_slot[BT_MELEE_MHIT_MAX];
+    int mhit_stamp[BT_MELEE_MHIT_MAX];
+    unsigned char mhit_n;
     unsigned char wpn_melee_atk[BT_SLOTS], wpn_melee_anim[BT_SLOTS], wpn_melee_phase[BT_SLOTS];
     unsigned char wpn_melee_hit_on[BT_SLOTS], wpn_melee_shooting[BT_SLOTS];
     unsigned char wpn_melee_pending[BT_SLOTS], wpn_melee_ddr[BT_SLOTS], wpn_melee_facing[BT_SLOTS];
@@ -770,6 +859,16 @@ typedef struct BtState {
     unsigned char wrng_shoot[BT_SLOTS], wrng_phase[BT_SLOTS];
     float wrng_anim[BT_SLOTS], wrng_spread[BT_SLOTS], wrng_rot[BT_SLOTS];
     int wrng_shots[BT_SLOTS], wrng_attack_id[BT_SLOTS];
+    /* weapon.gd:192-194 call_deferred("deferred_shoot"): the FIRE DECISION is
+     * made in _physics_process but the shot itself -- its accuracy/audio/spread
+     * draws and its get_next_cooldown draw -- runs in the frame's
+     * MessageQueue::flush, i.e. AFTER every deferred hurt handler queued that
+     * frame (flush_queries runs before iteration, so the hurt's call_deferred is
+     * queued first and the FIFO runs it first: player.gd:302/440's two draws
+     * precede the shot's four).  A slot with `wrng_pend` set made its decision
+     * this step and fires in this step's flush phase, in slot order. */
+    unsigned char wrng_pend[BT_SLOTS];
+    float wrng_pend_rot[BT_SLOTS];
     unsigned char e_charmed[BT_MAX], e_charm_shield[BT_MAX];
     short e_charm_by[BT_MAX];
     float e_charm_timer[BT_MAX];
@@ -847,6 +946,18 @@ typedef struct BtState {
      * applies it at the end of the NEXT step, so hp/iframes first read one row
      * later.  -1 = nothing queued. */
     short epend;
+    /* Every enemy whose contact Hitbox reported the player Hurtbox in the pair
+     * formed by step(t) -- not just the lowest slot.  `area_2d_sw.cpp:213-243`
+     * delivers one `area_entered` per monitored pair and `unit.gd:610-611`
+     * defers each handler, so the following flush runs one
+     * `hurt_area_entered_deferred` PER reported pair.  The player's damage is
+     * gated inside that handler (player.gd:425/535 return early while the
+     * invincibility timer runs), but the handler still finishes and calls
+     * `hitbox.hit_something` (unit.gd:608), so `enemy.gd:321-322`'s decaying
+     * slow and the pursuer reset fire for EVERY reported enemy, damaging or not.
+     * `epend` stays the lowest slot (the damage path); this set drives the
+     * per-enemy aftermath.  Cleared as each entry is consumed. */
+    unsigned char e_contact[BT_MAX];
     float edmg[BT_MAX], ecd[BT_MAX], espd[BT_MAX];
     float espeed_rand[BT_MAX]; /* Unit._speed_rand_value, retained across boosts */
     float ekbx[BT_MAX], ekby[BT_MAX];        /* stored Unit knockback vector */
@@ -871,7 +982,9 @@ typedef struct BtState {
      *   playback_speed changes; edkx/edky = its stored knockback_vector;
      *   edvx/edvy = the
      *   velocity cached for its next integration (a dying node is not in the
-     *   contact world, so bt_enemy_dying_step integrates it directly);
+     *   contact world, so bt_enemy_dying_step integrates it directly).  On a
+     *   spawn they hold the velocity that node member still carries from its
+     *   previous life (0 for a fresh node), see pool_lastvx/pool_lastvy;
      *   edkbx/edkby = the seed die() copies into edkx/edky --
      *   bt_death_knockback of the LAST hit's weighted direction and its RAW
      *   hitbox amount (unit.gd:348), refreshed by every hit primitive.
@@ -880,6 +993,16 @@ typedef struct BtState {
      * the node is recycled exactly when it leaves the tree. */
     BtHotEdying edying;
     float edvx[BT_MAX], edvy[BT_MAX];
+    /* Unit._integrate_forces_velocity, the per-slot COMMAND the enemy update loop
+     * caches for the next bt_phys_step (unit.gd:149-155).  It is a Unit member,
+     * not the body's velocity: bt_phys_step's integrate/damping and the contact
+     * solver write bodies[].vel, so a hit resolved at the frame's flush boundary
+     * can find a different value there than the command the node still carried.
+     * bt_mark_enemy_dead therefore seeds the corpse's first drift step (edvx/
+     * edvy) from THIS snapshot -- the velocity of the last Unit._physics_process
+     * before the death, which is exactly why the source's corpse moves like a
+     * live unit one more step and only then decays on the death knockback. */
+    float e_cmdvx[BT_MAX], e_cmdvy[BT_MAX];
     float edkx[BT_MAX], edky[BT_MAX];
     float edkbx[BT_MAX], edkby[BT_MAX];
     float emass[BT_MAX];                     /* base body mass (charge x5)   */
@@ -904,13 +1027,20 @@ typedef struct BtState {
      * writes it at spawn from bt_enemy_pool_acquire and reads it back at death
      * for bt_enemy_pool_release; bt_enemy_pool_reset neutralises every entry. */
     unsigned short e_instance[BT_MAX];
+    /* The retired instance id of a DYING slot (BT_POOL_NO_INST = none).  The
+     * node keeps its identity while its death clip runs -- free_entity() only
+     * parks it in the pool 60 frames later -- so the slot still owns the
+     * instance whose frozen Unit._integrate_forces_velocity
+     * (pool_lastvx/pool_lastvy) has to be written at that boundary, after
+     * e_instance was already retired. */
+    unsigned short e_dead_inst[BT_MAX];
     /* Frame (`ticks`) a slot was born.  entity_spawner.gd:319-331 spawn_entity
      * adds the enemy node from the DEFERRED birth boundary; Godot registers a
      * node added there for the NEXT frame's callback walk, so the newborn gets
      * its first `Physics2DServer::step` (bt_phys_step) but no `_physics_process`
      * during the frame it appears in.  The enemy update loop skips a slot whose
      * hold tick equals the current frame, exactly one frame. */
-    unsigned short e_hold_tick[BT_MAX];
+    int e_hold_tick[BT_MAX]; /* full episode tick; -1 means no hold */
     unsigned char ebeh[BT_MAX];
     unsigned char ewind[BT_MAX];
     float eatk[BT_MAX], echarge[BT_MAX], echarge_spd[BT_MAX];
@@ -926,7 +1056,12 @@ typedef struct BtState {
     unsigned char ecurse[BT_MAX];
     float eelapsed[BT_MAX];                  /* boss/attack state clock (WHOLE seconds) */
     float estate_timer[BT_MAX];              /* 1 Hz CheckStateTimer accumulator */
-    float edecay[BT_MAX];                    /* decaying_bonus_speed (contact slow) */
+    /* decaying_bonus_speed (contact slow).  The engine keeps this in a GDScript
+     * Variant, i.e. binary64 (unit.gd:38,158-161,734-741), so bt_decay_t is
+     * `double` on CPU/CUDA; see brotato_physics_math.h for why that precision
+     * decides the measured command velocities and for the documented float32
+     * approximation a backend without FP64 (Metal, BT_HAS_F64 == 0) uses. */
+    bt_decay_t edecay[BT_MAX];
     float ebtimer[BT_MAX];                   /* buffer/pursuer BoostTimer, FRAMES left */
     unsigned char espawn_n[BT_MAX];          /* spawner children emitted so far */
     unsigned char eboosted[BT_MAX];          /* entity.is_boosted (buffer) */
@@ -1034,6 +1169,17 @@ typedef struct BtState {
     unsigned int con_seq[BT_MAX_CONS];
     unsigned int con_seq_next;
     float matx[BT_MAX_MAT], maty[BT_MAX_MAT], matspd[BT_MAX_MAT];
+    /* item.gd:38 `drop(pos, p_rotation, push_back_destination)` sets the Area2D's
+     * `rotation = p_rotation`, so the Item's RectangleShape2D (item.tscn:7,
+     * extents 16) is ROTATED by the gold's own random drop angle:
+     * main.gd:736 `gold.drop(pos, rand_range(0, 2 * PI), ...)` draws it for every
+     * gold, and Gold/Consumable inherit that scene.  The angle is the node's
+     * rotation in radians; the Area2D overlap the pickup/attract/bag queries run
+     * is CIRCLE vs this rotated box (see bt_loot_circle_item_overlap), so the
+     * drawn angle -- already consumed from the RNG stream by bt_loot_gold_arc --
+     * is state, not a renderer detail.  Consumables always drop with rotation 0
+     * (main.gd:655,1460 pass a literal 0), so they need no field of their own. */
+    float mat_rot[BT_MAX_MAT];
     unsigned short matval[BT_MAX_MAT];
     unsigned char matalive[BT_MAX_MAT];
     float mat_arc[BT_MAX_MAT][6];
@@ -1054,6 +1200,13 @@ typedef struct BtState {
     /* pets/turrets/structures from items: real WeaponStats (damage/cooldown/
      * range/scaling) from BT_ITEM_WSTATS, not a scalar DPS. */
     float pet_x[BT_MAX_PET], pet_y[BT_MAX_PET];
+    /* Pet Node/Area2D pose as of the START of this frame's pet body step: the
+     * pose the flushed area query sees.  A pet is a RigidBody2D like the enemies
+     * (entity.tscn mode=2), so the server writes its integrated transform into
+     * the Node -- and therefore into every child Area2D's transform -- only at
+     * the NEXT frame's flush_queries (state.h:838-853): the query stage below
+     * samples pets at THIS pair, one integration behind pet_x/pet_y. */
+    float pet_hx[BT_MAX_PET], pet_hy[BT_MAX_PET];
     unsigned char pet_lm_pressed[BT_MAX_PET];
     float pet_dmg[BT_MAX_PET], pet_range[BT_MAX_PET];
     float pet_cd[BT_MAX_PET], pet_timer[BT_MAX_PET];
@@ -1290,6 +1443,9 @@ typedef struct BtState {
 
     float px, py, hp, max_hp, regen, armor;
     float iframe, regen_timer;
+    /* Collision re-enable waits for Timer timeout (< 0), whereas the observed
+     * Timer.is_stopped flag already changes at time_left <= 0. */
+    float p_hurtbox_frames;
     /* Deferred player-node stat scope (player.gd:349-368 update_player_stats).
      * `max_hp`, `armor`, `speed_pct` and `dodge` above are the IMMEDIATE
      * stat-layer reads (RunData.get_stat / Utils.get_stat) the observation and
@@ -1470,7 +1626,9 @@ typedef struct BtState {
     float xp_need;
 
     int wave, ticks, kills, waves_cleared, done, won, tick_in_wave, cleared_game;
-    float time_left, spawn_timer, wave_duration, episode_return, dmg_taken;
+    int group_last_second; /* WaveManager._last_time_checked */
+    bt_clock_t time_left;   /* engine Timer.time_left: binary64, advanced by the float32 delta */
+    float spawn_timer, wave_duration, episode_return, dmg_taken;
 
     /* WaveTimer's own TickTimer (ui/hud/wave_timer.gd:14-17,31; its main.tscn
      * node carries NO properties, so wait_time 1.0 and one_shot false).  The
@@ -1587,6 +1745,8 @@ typedef struct BtState {
     float group_interval[BT_MAX_LIVE_GROUPS];       /* accelerated repeating interval */
     float group_next_elapsed[BT_MAX_LIVE_GROUPS];   /* wave-elapsed time of next fire */
     int n_live_groups;
+    unsigned short group_repeat_order[BT_MAX_LIVE_GROUPS];
+    int n_group_repeats;
     /* ENDLESS generated groups (zone_service.gd:40-92).  A live slot whose
      * lg_dynamic flag is set is built at wave start by bt_build_endless_groups
      * instead of pointing at a BT_GROUPS row; its get_additional_groups fields
@@ -1710,6 +1870,20 @@ typedef struct BtState {
     unsigned short pool_next[BT_POOL_ID_CAP];
     unsigned char pool_kind[BT_POOL_ID_CAP];
     unsigned char pool_shots[BT_POOL_ID_CAP]; /* retained AttackBehavior._shots_taken at death */
+    /* Retained Unit._integrate_forces_velocity at the moment the node left the
+     * tree (unit.gd:149-155: `_integrate_forces_velocity = velocity` in
+     * _physics_process, read back by _integrate_forces as
+     * state.linear_velocity).  It is a NODE member, so a pooled node carries it
+     * across the pool and Physics2DServer's integrate_forces applies it on the
+     * respawn's FIRST step -- Godot's call_queries (physics_body_2d.cpp:378-395
+     * -> unit.gd:164-212) runs before the step and Unit._physics_process only
+     * afterwards, so that step uses the PREVIOUS life's value.  Measured on the
+     * seed-3 capture: a reused baby_alien appears at its birth position and on
+     * the NEXT row has moved 0.0449 px in the direction of its previous life's
+     * death drift, while a fresh node reports the birth position on both rows
+     * (its new Body2DSW starts at zero).  Like pool_shots this is per instance
+     * and is only written for a poolable kind; a FRESH spawn never reads it. */
+    float pool_lastvx[BT_POOL_ID_CAP], pool_lastvy[BT_POOL_ID_CAP];
     /* Fixed-stride per-instance init values. Allocation is monotonically by id
      * and every run has BT_MAX_KIND_INIT_OPS words, so its offset is exactly
      * id*BT_MAX_KIND_INIT_OPS. Retain the dense table's placement (including

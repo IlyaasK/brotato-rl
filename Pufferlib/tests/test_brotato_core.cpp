@@ -395,6 +395,84 @@ int main(void) {
             step1(&A, 0, obs, &rew, &term);
             check(A.materials == 30.0f, "distant material not auto-collected");
             check(A.matx[0] == A.px + 400.0f, "material outside attract radius does not move");
+
+            /* The ItemPickupArea is a CIRCLE (player.tscn radius 32 at (0,-24))
+             * against the gold's ROTATED BOX (item.tscn half extents 16, turned by
+             * item.gd:38's drop rotation -- main.gd:736 draws a fresh angle per
+             * gold), and it is a flushed area query, so it reads the frame's
+             * START-of-frame pose.  See bt_loot_circle_item_overlap (brotato_loot.h)
+             * for the source derivation and the pinned-engine measurement
+             * (~/nv_tmp/pickup_timing_oracle). */
+            {
+                /* 45 px out, drop angle 0: the near FACE is 29 px from the circle
+                 * (overlap) while the gold's CENTRE is 13 px outside it, so a
+                 * centre/point test misses this frame. */
+                bt_core_init(&A, 63u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+                A.n_live_groups = 0;
+                spawn_settled_gold(&A, A.px + 45.0f, A.py + BT_PICKUP_Y, 1);
+                A.mat_rot[0] = 0.0f;
+                check(A.matcount == 1 && A.materials == 30.0f, "box test: gold waiting 45 px out");
+                step1(&A, 0, obs, &rew, &term);
+                check_near(A.materials, 31.0f, 1e-6f,
+                           "the box face reaches the pickup circle 16 px beyond the centre");
+
+                /* 50 px out with a 45-degree drop angle: the corner reaches
+                 * 16*(cos+sin) = 22.63 px, so the box still overlaps (a model that
+                 * ignores the drop rotation misses it by 2 px). */
+                bt_core_init(&A, 64u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+                A.n_live_groups = 0;
+                spawn_settled_gold(&A, A.px + 50.0f, A.py + BT_PICKUP_Y, 1);
+                A.mat_rot[0] = 3.14159265f * 0.25f;
+                step1(&A, 0, obs, &rew, &term);
+                check_near(A.materials, 31.0f, 1e-6f,
+                           "the drop rotation turns the box corner towards the pickup circle");
+
+                /* The first returned query snapshot claims a stationary gold;
+                 * its next node walk homes it, then that returned query snapshot
+                 * banks it. No movement occurs after an item has been taken. */
+                bt_core_init(&A, 65u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+                A.n_live_groups = 0;
+                spawn_settled_gold(&A, A.px, A.py + BT_PICKUP_Y - 52.0f, 1);
+                A.mat_rot[0] = 0.0f;
+                float g0 = A.maty[0];
+                step1(&A, 0, obs, &rew, &term);
+                check(A.materials == 30.0f, "the 52 px pose is outside the box test");
+                check(A.maty[0] == g0 && A.mat_attr[0] == 1,
+                      "the first query claims the gold without moving it");
+                step1(&A, 0, obs, &rew, &term);
+                check_near(A.materials, 31.0f, 1e-6f,
+                           "the next walk enters the pickup area and its returned flush banks it");
+                check(A.maty[0] > g0 && A.maty[0] < g0 + 9.0f,
+                      "the gold homes once before that pickup flush");
+                float taken_y = A.maty[0];
+                step1(&A, 0, obs, &rew, &term);
+                check(A.maty[0] == taken_y, "a taken gold never moves on a later walk");
+
+                /* The bridge snapshot follows the query flush, before the next
+                 * node walk. After 11 movements the pickup is at x=1106.5;
+                 * the engine oracle fires at the next frame's entry at that
+                 * same position. The returned core row is therefore step 11,
+                 * not step 12 (which would move to x=1114 before reporting). */
+                int right3 = -1;
+                for (int a2 = 0; a2 < BT_ACTIONS; a2++)
+                    if (BT_MOVE_X[a2] > 0.0f && BT_MOVE_Y[a2] == 0.0f && right3 < 0) right3 = a2;
+                check(right3 >= 0, "a pure-right action exists for the moving-player case");
+                bt_core_init(&A, 66u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+                A.n_live_groups = 0;
+                float gx = A.px + 124.0f;   /* 1024 + 124 = 1148 == 48 px past frame 11's start pose */
+                spawn_settled_gold(&A, gx, A.py + BT_PICKUP_Y, 1);
+                A.mat_rot[0] = 0.0f;
+                A.mat_arc[0][BT_LOOT_ARC_PUSH] = 0.0f;
+                A.mat_arc[0][BT_LOOT_ARC_IDLE] = 60.0f;   /* idle never moves the gold */
+                A.mat_arc[0][BT_LOOT_ARC_MON] = 0.0f;     /* the idle step turns it on */
+                int picked = 0;
+                for (int t = 1; t <= 20 && !picked; t++) {
+                    step1(&A, right3, obs, &rew, &term);
+                    if (A.materials > 30.0f) picked = t;
+                }
+                check(picked == 11, "the returned snapshot includes the flush after 11 player movements");
+                check(A.matx[0] == gx, "the parked gold never moved before the pickup");
+            }
         }
     }
 
@@ -780,19 +858,25 @@ int main(void) {
             bt_apply_item(&A, (unsigned short)turret_item);
             check(A.n_summon_fx >= 1, "acquisition registers the structure effect");
             check(A.pet_n == 0, "no structure entity exists right after acquisition");
-            int c60 = 0, c62 = 0, c122 = 0, c123 = 0;
+            /* The StructureTimer is an IDLE-phase Timer, so its 1 s boundary
+             * sits two frames before the plain tick_in_wave % 60 == 0 gate
+             * (bt_structure_timer's cur_time = (tick_in_wave + 2) / 60): the
+             * queue lands on step 59, the birth countdown starts at 60 and the
+             * structure activates at 120. */
+            int c59 = 0, c60 = 0, c62 = 0, c119 = 0, c120 = 0;
             for (int t = 1; t <= 123; t++) {
                 step1(&A, 0, obs, &rew, &term);
+                if (t == 59) c59 = A.n_pend_struct;
                 if (t == 60) c60 = A.n_pend_struct;
                 if (t == 62) c62 = A.n_births;
-                if (t == 122) c122 = A.pet_alive[0];
-                if (t == 123) c123 = A.pet_alive[0];
+                if (t == 119) c119 = A.pet_alive[0];
+                if (t == 120) c120 = A.pet_alive[0];
             }
-            check(c60 == 0, "no structure queued before the 1 s StructureTimer tick");
-            check(A.n_pend_struct == 0, "the queue is drained by the SPAWN_DELAY poll");
-            check(c62 == 0 && A.n_births == 0, "the birth completes and is consumed");
-            check(c122 == 0, "not alive one frame before the birth countdown ends");
-            check(c123 == 1, "structure activates 60 frames after its birth");
+check(c59 == 1, "the 1 s StructureTimer tick queues the structure");
+            check(c60 == 0, "the queue is drained by the SPAWN_DELAY poll");
+            check(c62 >= 1 && A.n_births == 0, "the birth completes and is consumed");
+            check(c119 == 0, "not alive one frame before the birth countdown ends");
+            check(c120 == 1, "structure activates 60 frames after its birth");
             check(A.pet_isstruct[0] == 1, "the entity is a structures_hash structure");
             check_near(A.pet_body_r[0], BT_ITEM_SCENES[BT_ITEMS[turret_item].scene_geom].body_radius,
                        1e-3f, "body geometry comes from BT_ITEM_SCENES");
@@ -816,22 +900,86 @@ int main(void) {
             check(cd > 0, "the registered structure keeps its spawn cooldown");
             check(A.wave_duration > (float)cd && A.wave_duration <= 60.0f,
                   "wave 1 is short enough that only one repeat fits");
-            int live122 = 0, live123 = 0, live782 = 0, live783 = 0;
+            int l119 = 0, l120 = 0, l779 = 0, l780 = 0;
             for (int t = 1; t <= 800; t++) {
                 step1(&A, 0, obs, &rew, &term);
                 int n = 0;
                 for (int i = 0; i < A.pet_n; i++) if (A.pet_alive[i] && A.pet_isstruct[i]) n++;
-                if (t == 122) live122 = n;
-                if (t == 123) live123 = n;
-                if (t == 782) live782 = n;
-                if (t == 783) live783 = n;
+                if (t == 119) l119 = n;
+                if (t == 120) l120 = n;
+                if (t == 779) l779 = n;
+                if (t == 780) l780 = n;
             }
-            check(live122 == 0 && live123 == 1,
-                  "the base structure appears just after the wave's 1 s tick (tick 123)");
-            check(live782 == 1 && live783 == 2,
-                  "a repeat spawn lands at cur_time = spawn_cooldown (783 = 720+3+60)");
+            check(l119 == 0 && l120 == 1,
+                  "the base structure appears just after the wave's 1 s tick (tick 120)");
+            check(l779 == 1 && l780 == 2,
+                  "a repeat spawn lands at cur_time = spawn_cooldown");
             check(A.summon_overflow == 0 && A.pend_overflow == 0, "no silent queue overflow");
         }
+    }
+
+    /* Weapon-granted summon effect (the Pruner's garden).  run_data.gd's
+     * add_weapon folds WeaponData.effects into the player's effect bucket exactly
+     * like an item's, so owning the Pruner -- whose data carries
+     * weapons/melee/pruner/2/pruner_2_effect_1.tres, a TurretEffect on the garden
+     * -- must register a structure summon row and spawn that structure on the
+     * wave's StructureTimer tick.  The old code only scanned items, so
+     * n_summon_fx stayed 0 here; the weapon-owned row also carries
+     * item == BT_ITEM_NONE, and building its body geometry from BT_ITEMS[item]
+     * was an out-of-bounds read (a SIGSEGV on the garden's second spawn). */
+    {
+        int wid = BT_WEAPON_IDX_WEAPON_PRUNER_1;
+        check(wid >= 0 && wid < BT_NWEAPONS, "weapon_pruner_1 is in the weapon table");
+        if (wid >= 0) {
+            int r0 = BT_WEAPON_EFF_INDEX[BT_WEAPONS[wid].fx_first];
+            check(BT_WEAPONS[wid].fx_count >= 1 && BT_ITEM_EFF_ROWS[r0].item == BT_ITEM_NONE,
+                  "the Pruner carries a weapon-owned effect row (item == BT_ITEM_NONE)");
+            bt_core_init(&A, 203u, 0, 1, BT_CHARACTER_BULL, wid);
+            A.n_live_groups = 0;
+            check(A.n_summon_fx >= 1, "owning the Pruner registers the garden's summon row");
+            int early = 0;
+            for (int i = 0; i < A.pet_n; i++) if (A.pet_alive[i] && A.pet_isstruct[i]) early++;
+            check(early == 0, "no garden before the wave's StructureTimer tick");
+            int live119 = 0, live120 = 0;
+            for (int t = 1; t <= 121; t++) {
+                step1(&A, 0, obs, &rew, &term);
+                int n = 0;
+                for (int i = 0; i < A.pet_n; i++) if (A.pet_alive[i] && A.pet_isstruct[i]) n++;
+                if (t == 119) live119 = n;
+                if (t == 120) live120 = n;
+            }
+            check(live119 == 0 && live120 == 1, "the garden spawns on the idle-phase 1 s tick");
+            int gi = -1;
+            for (int i = 0; i < A.pet_n; i++) if (A.pet_alive[i] && A.pet_isstruct[i]) gi = i;
+            float row_geom_r = (BT_ITEM_EFF_ROWS[r0].scene < BT_NITEM_SCENES)
+                                   ? BT_ITEM_SCENES[BT_ITEM_EFF_ROWS[r0].scene].body_radius : 0.0f;
+            check(gi >= 0, "the garden entity exists after the tick");
+            check_near(A.pet_body_r[gi], row_geom_r, 1e-6f,
+                       "garden geometry comes from the weapon row's own scene, not BT_ITEMS[BT_ITEM_NONE]");
+            check(A.summon_overflow == 0, "no silent summon-queue overflow");
+        }
+    }
+
+    /* Garden fruit cadence.  turret.gd:110-121 gates the ANIMATION behind
+     * should_shoot() and only the animation's method frame calls shoot(), so the
+     * garden's first fruit must land BT_GARDEN_SHOOT_DELAY (13 frames; measured on
+     * v5_demon_s1) after the structure becomes a live pet -- not on that frame,
+     * which is what the old immediate-emission code did. */
+    {
+        bt_core_init(&A, 204u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_IDX_WEAPON_PRUNER_1);
+        A.n_live_groups = 0;
+        check(A.n_summon_fx >= 1, "the Pruner registers the garden for the cadence check");
+        int born = -1, fruit = -1;
+        for (int t = 1; t <= 200; t++) {
+            step1(&A, 0, obs, &rew, &term);
+            int n = 0;
+            for (int i = 0; i < A.pet_n; i++) if (A.pet_alive[i] && A.pet_isstruct[i]) n++;
+            if (born < 0 && n >= 1) born = t;
+            if (fruit < 0 && A.con_used > 0) fruit = t;
+        }
+        check(born > 0, "the garden becomes a live pet");
+        check(fruit == born + 13, "the first fruit lands 13 frames after the garden (shoot-animation frame)");
+        check(A.conkind[0] == BT_CONS_FRUIT, "the drop is the tier-common fruit consumable");
     }
 
     printf("[38] curse-transformed summon fields (dlc_1_data.gd)\n");
@@ -914,7 +1062,7 @@ int main(void) {
             /* only gold the lootworm's OWN ItemPickUpArea collects is doubled
              * (lootworm.gd:71-83); gold dropped on the player's body is taken by
              * the player's pickup pass first (it skips pet-claimed gold and runs
-             * before bt_pet_gold), so the sample gold must sit in the pet's reach
+             * before bt_pet_gold_step), so the sample gold must sit in the pet's reach
              * (ItemAttractArea r 100 / ItemPickUpArea r 30 around the pet). */
             spawn_settled_gold(&A, A.pet_x[0], A.pet_y[0], 5);
             step1(&A, 0, obs, &rew, &term);
@@ -1099,7 +1247,7 @@ int main(void) {
         int slot = 0;
         bt_spawn_kind_at(&A, slot, chaser, A.px, A.py + 60.0f, 0);
         check(A.ealive[slot] != 0, "one chaser is placed next to the player");
-        A.e_hold_tick[slot] = 0xFFFFu;   /* no newborn hold */
+        A.e_hold_tick[slot] = -1;   /* no newborn hold */
         float prev_hp = A.hp;
         int prev_count = A.ecount;
         int contact_frame = -1, kill_frame = -1;
@@ -1135,12 +1283,20 @@ int main(void) {
         A.ecount = 0;
         A.n_births = 0;
         int slot = 0;
+        /* 60 px keeps this scenario's PAIR semantics: the contact probe is true
+         * from frame 0 at shorter ranges (measured pair_frame 0 with
+         * contact_frame 8), whereas at 60 px the pair forms exactly when the
+         * chaser arrives and the +1 chain measures clean.  The player's item
+         * bucket must stay as the character set it up: clearing n_bk_active
+         * removes the Demon's own explode-on-hit item and the explosion never
+         * spawns (measured spawns=0, kill -1). */
         bt_spawn_kind_at(&A, slot, chaser, A.px, A.py + 60.0f, 0);
         check(A.ealive[slot] != 0, "one chaser is placed next to the Demon");
-        A.e_hold_tick[slot] = 0xFFFFu;   /* no newborn hold */
+        A.e_hold_tick[slot] = -1;   /* no newborn hold */
         float prev_hp = A.hp;
         int prev_count = A.ecount;
-        int pair_frame = -1, contact_frame = -1, kill_frame = -1;
+        int pair_frame = -1, contact_frame = -1, kill_frame = -1, spawn_frame = -1;
+        unsigned prev_spawned = A.expl.n_spawned;
         for (int f = 0; f < 40; f++) {
             step1(&A, 0, obs, &rew, &term);
             /* the step's own pair probe: the exact test the frame tail ran */
@@ -1148,13 +1304,29 @@ int main(void) {
                 pair_frame = f;
             if (contact_frame < 0 && A.hp < prev_hp) contact_frame = f;
             if (kill_frame < 0 && A.ecount < prev_count) kill_frame = f;
+            /* The character explosion is rolled on a contact HIT, so it need not
+             * fire on the first one: bt_item_expl_char_explode rolls
+             * bt_character_explode_chance, a utils-RNG draw like any other.
+             * Record its own spawn frame rather than assuming it. */
+            if (spawn_frame < 0 && A.expl.n_spawned > prev_spawned) spawn_frame = f;
+            prev_spawned = A.expl.n_spawned;
             prev_hp = A.hp;
             prev_count = A.ecount;
         }
         check(pair_frame >= 0, "the Demon/enemy contact pair forms");
         check(contact_frame == pair_frame + 1,
               "the deferred hit lands one frame after the pair forms");
-        check(kill_frame == contact_frame + 1,
+        check(spawn_frame >= 0,
+              "the contact hit spawns the character explosion");
+        /* start_explosion() enables the Hitbox collision with set_deferred, which
+         * takes effect on the NEXT physics step (brotato_item_explosions.h:160-161,
+         * plus the pool's age-0 rule: nothing is tested on the spawn frame), so the
+         * kill lands exactly one frame after the SPAWN -- whatever frame the roll
+         * fired on.  MEASURED with a per-frame pool trace: with the hurt delivery
+         * in its previous position the spawn is the contact frame itself, while
+         * with the boundary flush the roll fires on a later contact (frame 21,
+         * kill 22); the +1 relation to the spawn holds in both. */
+        check(kill_frame == spawn_frame + 1,
               "the krakens_eye explosion kills the adjacent enemy one frame later");
     }
 
@@ -1454,6 +1626,7 @@ int main(void) {
         A.enboost[p] = 7; A.ebonus[p] = 315.0f;
         A.ebtimer[p] = bt_timer_frames(BT_KIND_SELFBOOST[pk].cooldown);   /* no fire this step */
         A.epend = (short)p;
+        A.e_contact[p] = 1;   /* the probe queues the slot AND its reported-contact bit */
         step1(&A, 0, obs, &rew, &term);
         check((int)A.enboost[p] == 0, "a contact hit zeroes nb_times_boosted");
         check(A.ebonus[p] == 0.0f, "and zeroes bonus_speed");
@@ -1857,6 +2030,7 @@ int main(void) {
         A.enboost[p] = 7; A.ebonus[p] = 315.0f;
         A.ebtimer[p] = bt_timer_frames(BT_KIND_SELFBOOST[pk].cooldown);   /* no fire this step */
         A.epend = (short)p;
+        A.e_contact[p] = 1;   /* the probe queues the slot AND its reported-contact bit */
         step1(&A, 0, obs, &rew, &term);
         check((int)A.enboost[p] == 0, "a contact hit zeroes nb_times_boosted");
         check(A.ebonus[p] == 0.0f, "and zeroes bonus_speed");
@@ -2183,7 +2357,10 @@ int main(void) {
 
         /* A lethal hit through the shared primitive: unit.gd:344-356 defers die()
          * and _pending_die refuses every later hit of the same flush. */
-        A.phys.bodies[slot].vel = bt_v2(60.0f, 0.0f);   /* the next step's cached velocity: 1 px/frame */
+        A.phys.bodies[slot].vel = bt_v2zero(); /* solver velocity can differ from the Unit command */
+        A.e_cmdvx[slot] = 60.0f; A.e_cmdvy[slot] = 0.0f; /* Unit's cached command member */
+        A.ehx[slot] = A.ex[slot] - 1.0f; /* Node pose before that body's integration */
+        float loot_x = A.ehx[slot];
         A.edkbx[slot] = 0.6f; A.edkby[slot] = 0.0f;     /* death knockback: 0.6 * 100 = 60 px/s */
         int k = 0;
         (void)bt_item_expl_hit_enemy(&A, slot, A.ehp[slot] + 10.0f, 0, 1.0f,
@@ -2199,6 +2376,13 @@ int main(void) {
         bt_drain_kill_q(&A);
         check(!A.ealive[slot] && A.edying[slot] == BT_POOL_DEATH_FRAMES,
               "the queued die() starts the death animation");
+        int dropped_gold = -1;
+        for (int m = 0; m < A.mat_used; m++) if (A.matalive[m]) { dropped_gold = m; break; }
+        check(dropped_gold >= 0, "the lethal hit drops gold");
+        if (dropped_gold >= 0)
+            check_near(A.matx[dropped_gold], loot_x, 1e-5f,
+                       "loot originates at the Node pose, not the integrated corpse");
+        check_near(A.ex[slot], x0, 0.0f, "placing loot does not rewind the corpse");
 
         float want = x0 + 60.0f * BT_DT;   /* the death frame's cached velocity still applies */
         step1(&A, 0, obs, &rew, &term);
@@ -2245,7 +2429,7 @@ int main(void) {
             for (int i = 0; i < BT_MAX; i++) { bt_enemy_set_alive(&A, i, 0); bt_enemy_set_dying(&A, i, 0); A.epend_die[i] = 0; }
             A.ecount = 0;
             bt_spawn_kind_at(&A, 0, chaser, A.px + 200.0f, A.py, 0);
-            A.e_hold_tick[0] = 0xFFFFu;
+            A.e_hold_tick[0] = -1;
             check(A.ecount == 1, "one live enemy before the expiry frame");
             /* the core's own expiry test: time_left one BT_DT above 0 (see the
              * clock comment in bt_core_step) fires the wave end on the next step */
@@ -2295,7 +2479,7 @@ int main(void) {
             for (int i = 0; i < BT_MAX; i++) { bt_enemy_set_alive(&A, i, 0); bt_enemy_set_dying(&A, i, 0); A.epend_die[i] = 0; }
             A.ecount = 0;
             bt_spawn_kind_at(&A, 0, bruiser, A.px + 200.0f, A.py, 0);
-            A.e_hold_tick[0] = 0xFFFFu;
+            A.e_hold_tick[0] = -1;
             A.eatk[0] = 1000.0f;          /* no attack clock activity in the fixture */
             A.ewind[0] = 0;
             A.echarge[0] = 10.0f;         /* the dash's unlock Timer, frames left */
@@ -2339,7 +2523,7 @@ int main(void) {
             for (int i = 0; i < BT_MAX; i++) { bt_enemy_set_alive(&A, i, 0); bt_enemy_set_dying(&A, i, 0); A.epend_die[i] = 0; }
             A.ecount = 0;
             bt_spawn_kind_at(&A, 0, bruiser, A.px + 200.0f, A.py, 0);
-            A.e_hold_tick[0] = 0xFFFFu;
+            A.e_hold_tick[0] = -1;
             A.eatk[0] = 1000.0f;
             A.ewind[0] = 0;
             A.echarge[0] = 0.0f;          /* no dash: the Timer is not running */
@@ -2373,7 +2557,7 @@ int main(void) {
         A.ecount = 0; A.n_kill_q = 0;
         for (int t = 0; t < 3; t++) {
             bt_spawn_kind_at(&A, t, chaser, A.px + 20.0f, A.py - 30.0f + 30.0f * (float)t, 0);
-            A.e_hold_tick[t] = 0xFFFFu;
+            A.e_hold_tick[t] = -1;
             /* crit-lethal only: a crit (1 * 3) kills, a plain hit (1) does not,
              * so the order its crit roll draws from IS observable in the kills. */
             A.ehp[t] = 2.0f; A.emax[t] = 2.0f;
@@ -2479,6 +2663,7 @@ int main(void) {
         A.enboost[v] = 5; A.ebonus[v] = 100.0f;
         A.ebtimer[v] = bt_timer_frames(BT_KIND_SELFBOOST[vk].cooldown);
         A.epend = (short)v;
+        A.e_contact[v] = 1;   /* the probe queues the slot AND its reported-contact bit */
         step1(&A, 0, obs, &rew, &term);
         check(A.mv_boost[v] == 1, "the switch is sticky (movement_behavior_changed)");
         /* a campaign pursuer never switches */
@@ -2511,10 +2696,10 @@ int main(void) {
         A.ecount = 0; A.n_kill_q = 0; A.n_kill_tq = 0;
         int b = bt_reserve_slot(&A);
         bt_spawn_kind_at(&A, b, chaser, A.px + 300.0f, A.py, 0);
-        A.e_hold_tick[b] = 0xFFFFu;
+        A.e_hold_tick[b] = -1;
         int w = bt_reserve_slot(&A);
         bt_spawn_kind_at(&A, w, chaser, A.px + 320.0f, A.py, 0);
-        A.e_hold_tick[w] = 0xFFFFu;
+        A.e_hold_tick[w] = -1;
         /* b dies to a burn tick this frame; w survives it and is killed by the
          * frame's area hit, so the two dies must come out in that rank. */
         A.ehp[b] = 1.0f; A.ehp[w] = 50.0f;
@@ -2566,7 +2751,7 @@ int main(void) {
          * freshly created Main scene's first physics frame, so its WaveTimer
          * reads duration - 1/60 (measured on v5 s1 row 0; the clock then tracks
          * the game frame for frame and no observation compensates). */
-        check(A.time_left == A.wave_duration - BT_DT,
+        check(A.time_left == (bt_clock_t)A.wave_duration - (bt_clock_t)BT_DT,
               "a fresh episode's wave clock is one frame into the wave");
         check(fresh_time > 0.0f && fresh_time < 1.0f, "the fresh wave-time feature is in (0,1)");
 
@@ -2581,7 +2766,7 @@ int main(void) {
         bt_core_observe(&A, obs);
         check(A.ticks == 0, "reset zeroes the tick counter");
         check(A.phase == 0, "reset returns to the combat phase");
-        check(A.time_left == A.wave_duration - BT_DT,
+        check(A.time_left == (bt_clock_t)A.wave_duration - (bt_clock_t)BT_DT,
               "reset restores time_left one frame into the fresh wave (same prologue)");
         check(A.tick_in_wave == 0, "reset clears the in-wave tick counter");
         check(A.tick_sound_left == 0, "reset disarms the wave tick-sound timer");
@@ -2603,7 +2788,7 @@ int main(void) {
         bt_core_reset(&B);
         bt_core_observe(&B, obs);
         float fresh_ovr = obs[WAVE_TIME];
-        check(B.wave == 20 && B.wave_duration == 12.0f && B.time_left == 12.0f - BT_DT,
+        check(B.wave == 20 && B.wave_duration == 12.0f && B.time_left == (bt_clock_t)12.0f - (bt_clock_t)BT_DT,
               "a fresh reset honours start_wave + wave_ovr (wave 20 at the 12 s override, "
               "one prologue frame into its clock)");
 
@@ -2611,7 +2796,7 @@ int main(void) {
         bt_core_reset(&B);
         bt_core_observe(&B, obs);
         check(B.wave == 20, "reset re-enters the configured start_wave after any history");
-        check(B.wave_duration == 12.0f && B.time_left == 12.0f - BT_DT,
+        check(B.wave_duration == 12.0f && B.time_left == (bt_clock_t)12.0f - (bt_clock_t)BT_DT,
               "the wave_ovr duration survives the reset (the clock is one prologue "
               "frame in, like every entry)");
         check(B.ticks == 0 && B.tick_in_wave == 0 && B.tick_sound_left == 0,
@@ -2803,7 +2988,7 @@ int main(void) {
                 bt_core_step(&A, act, obs, &rew, &term);
             }
             for (int i = 0; i < BT_MAX; i++)
-                if (A.ealive[i] && A.ekind[i] == k_baby && A.e_hold_tick[i] >= 120u)
+                if (A.ealive[i] && A.ekind[i] == k_baby && A.e_hold_tick[i] >= 120)
                     slot = i;
             check(slot >= 0, "the wave-20 group's baby_alien is born on tick 123");
             if (slot >= 0) {
@@ -2846,6 +3031,7 @@ int main(void) {
             A.px = 1000.0f; A.py = 500.0f;
             (void)bt_spawn_kind_at(&A, 0, k, 1300.0f, 500.0f, 0);
             A.ehx[0] = 1300.0f; A.ehy[0] = 500.0f;
+            A.espd[0] = 30.0f; /* remain in motion until the telegraph, not at its target */
             bt_core_step(&A, 0, obs, &rew, &term);      /* newborn hold */
             A.eatk[0] = (float)cd_f;                    /* the `_ready` get_cd() */
             int lock_at = 0, shoot_at = 0, unlock_at = 0;
@@ -2929,6 +3115,48 @@ int main(void) {
         bt_enemy_set_alive(&A, 31, 1); bt_enemy_set_alive(&A, 32, 1);
         check(bt_enemy_next(&A, 31, 1) == 31 && bt_enemy_next(&A, 32, 1) == 32,
               "adjacent slots across a word boundary preserve order");
+    }
+
+    printf("[72] wave events preserve first-time versus repeat queue order\n");
+    {
+        bt_core_init(&A, 801u, 0, 1, BT_CHARACTER_BULL, BT_WEAPON_NONE);
+        int repeated = find_kind("baby_alien"), fresh_kind = find_kind("chaser");
+        A.n_live_groups = 2;
+        A.n_group_repeats = 1;
+        A.group_repeat_order[0] = 0;
+        A.n_pend_enemy = 0;
+        for (int g = 0; g < 2; ++g) {
+            A.lg_dynamic[g] = 1;
+            A.lg_timing[g] = 10;
+            A.lg_interval[g] = 5.0f;
+            A.lg_area[g] = -1.0f;
+            A.lg_edge[g] = 0;
+            A.lg_minn[g] = A.lg_maxn[g] = 1;
+            A.live_mult[g] = 1;
+        }
+        A.lg_kind[0] = (unsigned short)repeated;
+        A.lg_kind[1] = (unsigned short)fresh_kind;
+        A.group_fired[0] = 1; A.group_fired[1] = 0;
+        A.group_repeating[0] = 1;
+        A.group_next_elapsed[0] = 10.0f;
+        A.group_interval[0] = 5.0f;
+        bt_fire_groups(&A, 10.0f);
+        check(A.n_pend_enemy == 2, "both due groups enqueue one enemy");
+        check(A.pend_enemy[0].kind == fresh_kind && A.pend_enemy[1].kind == repeated,
+              "the new group enqueues before the earlier table slot's repeat");
+
+        A.n_pend_enemy = 0;
+        A.group_repeating[0] = 1; A.group_repeating[1] = 0;
+        A.group_next_elapsed[0] = 10.001f;
+        A.wave_duration = 20.0f; A.time_left = 10.0f;
+        A.tick_in_wave = 600; A.group_last_second = 9;
+        bt_core_step(&A, 0, obs, &rew, &term);
+        check(A.group_repeating[0] == 1 && A.n_pend_enemy == 0,
+              "a due fractional repeat waits while the timer's integer part is unchanged");
+        A.tick_in_wave = 660;
+        bt_core_step(&A, 0, obs, &rew, &term);
+        check(A.group_repeating[0] == 0,
+              "the repeat emits at the next integer timer transition");
     }
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

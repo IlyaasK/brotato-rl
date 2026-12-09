@@ -52,10 +52,13 @@
 #define BT_LUNG_ZONE_R  52.0096f
 /* evil_mob.tscn ItemAttractArea: CircleShape2D default r 10 at scale (10,10)
  * -> 100, root-local (0,0).  ItemPickUpArea: r 10 at scale (3,3) -> 30 at
- * root-local (0,-10). */
-#define BT_MOB_ATTRACT2  10000.0f   /* 100^2 */
+ * root-local (0,-10).  Both are CIRCLE-vs-ITEM overlaps: gold.tscn inherits
+ * item.tscn's RectangleShape2D (half extents 16) rotated by the drop angle, so
+ * the queries test the circle against that box (bt_loot_circle_item_overlap),
+ * never the gold's centre. */
+#define BT_MOB_ATTRACT_R  100.0f    /* 10-unit CircleShape2D x scale (10,10) */
+#define BT_MOB_PICKUP_R   30.0f     /* 10-unit CircleShape2D x scale (3,3)     */
 #define BT_MOB_PICKUP_DY (-10.0f)
-#define BT_MOB_PICKUP2   900.0f     /* 30^2 */
 
 /* Deferred death queue: a stargazer's death must kill its linked lung, but the
  * death path itself is not re-entrant (bt_credit_kill drains death events), so
@@ -475,9 +478,48 @@ BT_HD static void bt_enemy_lifecycle_drain_kills(BT_DEVICE BtState* s) {
     s->n_lk_q = 0;
 }
 
-/* Once per frame.  Placement in bt_core_step: before the material pass, so an
- * evil_mob claims a gold before the player's this-frame attract test and the
- * player can still steal it back when strictly closer (player.gd:1028-1029). */
+/* evil_mob.gd:22-40 flushed Area callbacks, published at the returned-snapshot
+ * boundary after item movement. ehx/ehy hold the NPC Area pose tested by the
+ * physics step; matx/maty hold this walk's gold pose. The Node pose read inside
+ * a real callback can already be newer (tests/brotato_pickup_mob_lag.gd).
+ * Order inside the source's own handlers: the PickUpArea eats ANY gold in range
+ * (evil_mob.gd:30-40 tests no owner) and returns; only otherwise does the
+ * AttractArea claim an unowned one (evil_mob.gd:22-26).  gold.pickup(-1) marks
+ * the item already_picked_up, so a gold this pass eats cannot also be banked by
+ * the player's pass in the same frame. */
+BT_HD static void bt_mob_gold_query(BT_DEVICE BtState* s, int player_live) {
+    for (int i = bt_enemy_next(s, 0, 1); i < (int)s->e_used; i = bt_enemy_next(s, i + 1, 1)) {
+        if (!s->ealive[i] || s->eneutral[i]) continue;
+        if (!(BT_KIND_MOVK[s->ekind[i]] & BT_MOVK_EVIL_MOB)) continue;
+        for (int m = 0; m < (int)s->mat_used; m++) {
+            if (!s->matalive[m]) continue;
+            if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;   /* not monitorable yet */
+            if (bt_loot_circle_item_overlap(s->ehx[i], s->ehy[i] + BT_MOB_PICKUP_DY,
+                                            BT_MOB_PICKUP_R,
+                                            s->matx[m], s->maty[m], s->mat_rot[m])) {
+                bt_enemy_lifecycle_mob_eat(s, i, m);
+                continue;
+            }
+            if (s->mat_by[m] != 0) continue;                         /* a pet owns it */
+            if (s->mat_attr[m] != 0 && s->mat_attr[m] != 1) continue;
+            int owner = (int)s->mat_mob[m];
+            if (owner >= 0 && (owner != i || !s->ealive[owner] || s->eneutral[owner]))
+                owner = -1;
+            if (owner < 0) {
+                /* A dead player claims nothing (its area is monitoring-off), so the
+                 * mob may take the gold back. */
+                if (player_live && s->mat_attr[m] == 1) continue;   /* already the player's */
+                if (!bt_loot_circle_item_overlap(s->ehx[i], s->ehy[i], BT_MOB_ATTRACT_R,
+                                                 s->matx[m], s->maty[m], s->mat_rot[m]))
+                    continue;
+                s->mat_mob[m] = (short)i;
+                owner = i;
+            }
+            (void)owner;
+        }
+    }
+}
+
 BT_HD static void bt_enemy_lifecycle_tick(BT_DEVICE BtState* s) {
     /* 0. charm expiry: charm_enemy_effect_behavior.gd:151-156 the CharmTimer
      * (wait_time = Utils.CHARM_DURATION) times out into _parent.die(), whose
@@ -520,38 +562,16 @@ BT_HD static void bt_enemy_lifecycle_tick(BT_DEVICE BtState* s) {
         }
     }
 
-    /* 3. evil_mob gold (evil_mob.gd:14-40 + item.gd:56-68) */
+    /* 3. evil_mob gold movement (item.gd:56-68): a mob-owned gold's own
+     * _physics_process, which the player's material pass skips.  The mob's
+     * claims and eats run at the returned-snapshot query boundary, so this
+     * loop only moves gold claimed by an earlier flush. */
     for (int i = bt_enemy_next(s, 0, 1); i < (int)s->e_used; i = bt_enemy_next(s, i + 1, 1)) {
         if (!s->ealive[i] || s->eneutral[i]) continue;
         if (!(BT_KIND_MOVK[s->ekind[i]] & BT_MOVK_EVIL_MOB)) continue;
         for (int m = 0; m < (int)s->mat_used; m++) {
             if (!s->matalive[m]) continue;
-            if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;   /* not monitorable yet */
-            /* PickUpArea (evil_mob.gd:30-40): eats ANY gold in range, no owner
-             * test -- the source's area_entered has none either. */
-            float px = s->ex[i], py = s->ey[i] + BT_MOB_PICKUP_DY;
-            float pdx = s->matx[m] - px, pdy = s->maty[m] - py;
-            if (pdx * pdx + pdy * pdy <= BT_MOB_PICKUP2) {
-                bt_enemy_lifecycle_mob_eat(s, i, m);
-                continue;
-            }
-            if (s->mat_by[m] != 0) continue;                         /* a pet owns it */
-            if (s->mat_attr[m] != 0 && s->mat_attr[m] != 1) continue;
-            int owner = (int)s->mat_mob[m];
-            if (owner >= 0 && (owner != i || !s->ealive[owner] || s->eneutral[owner]))
-                owner = -1;
-            if (owner < 0) {
-                if (s->mat_attr[m] == 1) continue;   /* already the player's */
-                /* AttractArea (evil_mob.gd:22-26): claim an unowned gold. */
-                float adx = s->matx[m] - s->ex[i], ady = s->maty[m] - s->ey[i];
-                if (adx * adx + ady * ady > BT_MOB_ATTRACT2) continue;
-                s->mat_mob[m] = (short)i;
-                owner = i;
-            }
-            if (owner != i) continue;
-            /* the source homes the gold toward attracted_by (item.gd:56-68) with
-             * its own _physics_process, which the material pass no longer runs
-             * for a mob-owned gold. */
+            if ((int)s->mat_mob[m] != i) continue;
             s->mat_attr[m] = 1;
             (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m], &s->mat_attr[m],
                                     0, s->ex[i], s->ey[i], BT_DT);

@@ -195,8 +195,14 @@ BT_HD static float bt_reward_shaping(BT_DEVICE BtState* s, const BT_THREAD float
 BT_HD static float bt_reward_wave_bonus(BT_DEVICE BtState* s) {
     float w = (float)s->wave;
     float extra = s->rew.wave_scale;
-    if (extra <= 0.0f || s->wave <= BT_WAVES) return R_WAVE;
-    return R_WAVE * (1.0f + extra * (w - (float)BT_WAVES) * 0.1f);
+    /* rw_wave: the flat reward for completing a wave.  0 keeps the historical
+     * R_WAVE base, so profiles that do not set it are unaffected. */
+    float base = s->rew.wave > 0.0f ? s->rew.wave : R_WAVE;
+    if (extra <= 0.0f || s->wave <= BT_WAVES) return base;
+    /* Past the campaign the bonus escalates with depth, which is what the
+     * guide's "snowball into high endless" objective asks for; rw_wave_scale
+     * is the explicit opt-in. */
+    return base * (1.0f + extra * (w - (float)BT_WAVES) * 0.1f);
 }
 
 /* ---------------------------------------------------------------------------
@@ -236,6 +242,9 @@ BT_HOST_ONLY(static inline void bt_reward_cfg_init(BT_DEVICE BtState* s, Dict* k
     BT_RW_NUM(items, "rw_items", 0.0f);
     BT_RW_NUM(pivot, "rw_pivot", 0.0f);
     BT_RW_NUM(wave_scale, "rw_wave_scale", 0.0f);
+    /* Flat reward for COMPLETING a wave (the guide-driven "+1 per wave").
+     * 0 keeps the historical R_WAVE base so other profiles are unaffected. */
+    BT_RW_NUM(wave, "rw_wave", 0.0f);
     it = dict_find(kv, "rw_late_wave");
     s->rew.late_wave = it ? (int)it->value : BT_WAVES;
     for (int k = 0; k < BT_RW_NITEMS; k++)

@@ -146,7 +146,7 @@ BT_HD int bt_weapon_observe_append(BT_DEVICE BtState* s, BT_DEVICE float* o, int
         o[b++] = (float)s->wpn_tier[slot] * 0.25f;   /* /4 */
         o[b++] = (float)def->kind;
         o[b++] = cd;
-        o[b++] = (float)st.damage * 0.1f;
+        o[b++] = (float)st.damage / 10.0f;
         o[b++] = (float)st.max_range / BT_ARENA_W;
         o[b++] = st.crit_chance;
         o[b++] = s->wpn_cursed[slot] ? 1.0f : 0.0f;

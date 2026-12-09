@@ -284,6 +284,8 @@ int main(void) {
                       "each spawned gold starts its push-back arc");
                 check(st.mat_attr[m] == 0, "a spawned gold has no attractor");
                 check(st.matx[m] == 100.0f && st.maty[m] == 100.0f, "the gold starts at the kill position");
+                check(st.mat_rot[m] >= 0.0f && st.mat_rot[m] <= BT_LOOT_TWO_PI,
+                      "the drawn drop rotation (main.gd:736) is state, not discarded");
             }
             check(n == 2, "two live golds");
         }
@@ -512,7 +514,10 @@ int main(void) {
         bt_loot_wave_end_begin(&st);
         check(st.matalive[0] == 1 && st.mat_attr[0] == BT_LOOT_ATTR_BAG,
               "the window aims the live gold at the bag");
-        for (int t = 0; t < 120 && st.matalive[0]; t++) bt_loot_wave_end_step(&st);
+        for (int t = 0; t < 120 && st.matalive[0]; t++) {
+            bt_loot_wave_end_query(&st, 1);   /* the frame's entry callbacks */
+            bt_loot_wave_end_step(&st);       /* then item.gd's flight */
+        }
         check(st.matalive[0] == 0, "the coin reaches the bag inside the window");
         check(st.bonus_gold == 3, "the bag banks the coin's value as bonus_gold");
         check(near(st.materials, m0) && near(st.xp, 0.0f),
@@ -539,7 +544,10 @@ int main(void) {
          * travel at most bt_loot_flight_capacity(120) in the window */
         bt_loot_set_bag_view(&st, 1920.0f, 1080.0f, 1.0f, -3000.0f, -2500.0f);
         bt_loot_wave_end_begin(&st);
-        for (int t = 0; t < 120; t++) bt_loot_wave_end_step(&st);
+        for (int t = 0; t < 120; t++) {
+            bt_loot_wave_end_query(&st, 1);
+            bt_loot_wave_end_step(&st);
+        }
         {
             /* proof of the enforced outcome: the coin's distance to the bag
              * exceeds everything the attraction ramp can cover in the window */
@@ -568,6 +576,7 @@ int main(void) {
         BtRng take_before = st.rng;
         bt_loot_wave_end_begin(&st);
         check(st.con_attr[2] == 1, "the window attracts the consumable to the player");
+        bt_loot_wave_end_query(&st, 1); /* flushed overlap, before item movement */
         bt_loot_wave_end_step(&st);
         check(st.conalive[2] == 0, "the fruit is picked up on its arrival frame");
         check(near(st.hp, 13.0f), "the fruit heals its 3 HP");
@@ -583,6 +592,7 @@ int main(void) {
         st.con_arc[1][BT_LOOT_ARC_PUSH] = 0.0f;
         st.con_arc[1][BT_LOOT_ARC_MON] = 1.0f;
         bt_loot_wave_end_begin(&st);
+        bt_loot_wave_end_query(&st, 1);
         bt_loot_wave_end_step(&st);
         check(st.conalive[1] == 0 && st.pending_items == 1 &&
               st.pending_item_kind[0] == BT_CONS_ITEM_BOX,
@@ -607,11 +617,101 @@ int main(void) {
             st.con_arc[i][BT_LOOT_ARC_MON] = 1.0f;
         }
         bt_loot_wave_end_begin(&st);
+        bt_loot_wave_end_query(&st, 1);
         bt_loot_wave_end_step(&st);
         check(st.pending_items == 2 &&
               st.pending_item_kind[0] == BT_CONS_LEGENDARY_BOX &&
               st.pending_item_kind[1] == BT_CONS_ITEM_BOX,
               "same-frame arrivals resolve in insertion order, not slot order");
+    }
+
+    /* ---- the Area2D overlap every dropped-item query is ------------------ */
+    {
+        /* The pinned-engine oracle (~/nv_tmp/pickup_timing_oracle) walks a box
+         * (half extents 16) from x=100 towards a circle radius 32 at x=0 in -10
+         * px physics steps; the first area_entered fires on the frame whose pose
+         * is x=40.  x=50 must miss (the near face is 34 px, 2 px outside) and
+         * x=40 must hit (the face is 24 px) -- a wider radius would fire at 50. */
+        check(!bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 50.0f, 0.0f, 0.0f),
+              "oracle: the box face at 34 px misses the radius-32 circle");
+        check(bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 40.0f, 0.0f, 0.0f),
+              "oracle: the box face at 24 px overlaps it");
+        /* touching counts (the shape distance is exactly the radius), matching
+         * the engine's `dmin > 0 || dmax < 0` separation test. */
+        check(bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 48.0f, 0.0f, 0.0f),
+              "a face exactly on the circle overlaps");
+        check(!bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 48.0001f, 0.0f, 0.0f),
+              "and 0.0001 px further back does not");
+        /* item.gd:38's drop rotation turns the box's support: at 45 degrees the
+         * corner reaches 16*(cos45+sin45) = 22.63 px, so a centre 54 px away still
+         * overlaps although the axis-aligned face would be 38 px short. */
+        check(bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 54.0f, 0.0f, 3.14159265f * 0.25f),
+              "a 45-degree drop turns the corner into the circle at 54 px");
+        check(!bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 54.0f, 0.0f, 0.0f),
+              "the same pose unrotated misses");
+        /* diagonal approach: the closest feature is the CORNER, and the test is
+         * the exact distance to the box, not a bounding radius. */
+        check(bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 38.0f, 38.0f, 0.0f),
+              "the corner at (22,22) is 31.11 px from the centre: overlap");
+        check(!bt_loot_circle_item_overlap(0.0f, 0.0f, 32.0f, 39.0f, 39.0f, 0.0f),
+              "the corner at (23,23) is 32.53 px away: miss");
+        /* the player queries compose their circle offset: ItemPickupArea's circle
+         * sits at (0,-24) while the magnet circle is centred on the player root. */
+        check(bt_loot_player_pickup_overlap(0.0f, 24.0f, 0.0f, 45.0f, 0.0f),
+              "45 px below the pickup circle (0,-24) overlaps (the face is at 29)");
+        check(!bt_loot_player_pickup_overlap(0.0f, 24.0f, 0.0f, 50.0f, 0.0f),
+              "50 px below it does not: the (0,-24) offset is applied");
+        check(bt_loot_player_attract_overlap(0.0f, 0.0f, BT_ATTRACT_R, 0.0f, 0.0f, 0.0f),
+              "the magnet circle is centred on the player root");
+    }
+
+    /* Shop/upgrade scenes have no item areas. A monitorable leftover slot must
+     * not collect or draw RNG until there is a live combat-scene owner. */
+    {
+        fresh(33);
+        st.hp = st.max_hp = st.p_max_hp = 30.0f;
+        st.matcount = 0;
+        bt_spawn_material(&st, st.px, st.py + BT_PICKUP_Y, 3);
+        st.mat_arc[0][BT_LOOT_ARC_MON] = 1.0f;
+        BtRng before = st.rng;
+        for (int phase = 1; phase <= 2; phase++) {
+            st.phase = phase;
+            bt_item_callback_pass(&st);
+            check(st.matalive[0] && near(st.materials, 0.0f) && st.rng.state == before.state,
+                  "non-combat scenes leave a leftover pickup untouched");
+        }
+        st.phase = 0;
+        st.hp = 0.0f;
+        bt_item_callback_pass(&st);
+        check(st.matalive[0] && near(st.materials, 0.0f) && st.rng.state == before.state,
+              "a dead player's disabled pickup areas cannot collect");
+        st.hp = 30.0f;
+        bt_item_callback_pass(&st);
+        check(!st.matalive[0] && near(st.materials, 3.0f),
+              "a live combat owner collects the same overlapping item");
+    }
+
+    /* main.tscn: Materials precedes Entities. Homing runs before the Player
+     * walks, even though the core schedules its material loop afterward. */
+    {
+        bt_core_init(&st, 34, 0, 0, BT_CHARACTER_BULL, BT_WEAPON_NONE, 0);
+        st.n_live_groups = 0;
+        float x = st.px + 100.0f, y = st.py + 100.0f;
+        bt_spawn_material(&st, x, y, 1);
+        bt_loot_item_place(st.mat_arc[0], x, y);
+        st.mat_arc[0][BT_LOOT_ARC_PUSH] = 0.0f;
+        st.mat_arc[0][BT_LOOT_ARC_IDLE] = 0.0f;
+        st.mat_arc[0][BT_LOOT_ARC_MON] = 1.0f;
+        st.mat_attr[0] = 1;
+        int right = 1;
+        while (right < BT_ACT_MOVE_COUNT &&
+               !(BT_MOVE_X[right] == 1.0f && BT_MOVE_Y[right] == 0.0f)) right++;
+        float obs[BT_OBS_SIZE], reward, terminal;
+        bt_core_step(&st, right, obs, &reward, &terminal);
+        const float travel = (500.0f / 60.0f) * 0.7071067811865475f;
+        check(st.px > x - 100.0f && std::fabs(st.matx[0] - (x - travel)) < 2e-4f &&
+              std::fabs(st.maty[0] - (y - travel)) < 2e-4f,
+              "a moving player's gold homes toward its pre-movement position");
     }
 
     /* ---- determinism ---------------------------------------------------- */

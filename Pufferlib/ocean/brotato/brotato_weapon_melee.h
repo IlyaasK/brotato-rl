@@ -43,8 +43,9 @@
  *     Projectiles path, bt_wproj_spawn_onhit_n), then the weapon-side lifesteal /
  *     tally / break_on_hit / custom_hit_sounds,
  *   * weapon.gd:299-301 reload_turrets_on_shoot (Weapon.shoot is shared by melee),
- *   * the cooldown decrement / re-arm in TICKS, and the per-slot runtime hooks
- *     (bt_weapon_melee_slot_reset/move/erase) for dense compaction.
+ *   * the cooldown decrement in TICKS and its re-arm in the frame flush (the
+ *     deferred get_next_cooldown, bt_melee_flush), and the per-slot runtime
+ *     hooks (bt_weapon_melee_slot_reset/move/erase) for dense compaction.
  *
  * WHAT IT DOES NOT OWN (it calls these, never re-implements them)
  *   * weapon identity / cooldown slot arrays (WeaponInventory): wpn_* fields,
@@ -96,11 +97,18 @@
  *     unsigned char  wpn_melee_phase[BT_SLOTS];      0 idle,1 recoil,2 out,3 out2,4 back
  *     unsigned char  wpn_melee_hit_on[BT_SLOTS];     enable_hitbox window
  *     unsigned char  wpn_melee_shooting[BT_SLOTS];   _is_shooting
- *     unsigned char  wpn_melee_pending[BT_SLOTS];    retained for the BtState
- *                                                    layout; the deferred-shoot
- *                                                    frame no longer exists
- *                                                    (the swing starts in the
- *                                                    should_shoot tick)
+ *     unsigned char  wpn_melee_pending[BT_SLOTS];    a swing DECIDED this step
+ *                                                    whose two RNG draws
+ *                                                    (accuracy spread
+ *                                                    weapon.gd:344-346,
+ *                                                    get_next_cooldown
+ *                                                    weapon.gd:315) run in the
+ *                                                    frame flush (weapon.gd:
+ *                                                    192-195 defers EVERY weapon,
+ *                                                    so unit.gd:610-611's hurt
+ *                                                    draws -- queued before
+ *                                                    iteration -- precede the
+ *                                                    swing's)
  *     unsigned char  wpn_melee_ddr[BT_SLOTS];        deal_dmg_on_return
  *     unsigned char  wpn_melee_facing[BT_SLOTS];     player facing sign (idle angle)
  *
@@ -116,6 +124,14 @@
  *                  the same frame like every other hit site.
  *                  player_moving = (BT_MOVE_X[action] != 0 || BT_MOVE_Y[action] != 0);
  *                  move_dir_x = BT_MOVE_X[action] (facing only).
+ *                  bt_core_step then runs the frame's MessageQueue flush as ONE
+ *                  slot-ordered pass (bt_ranged_flush_slot + bt_melee_flush_slot
+ *                  per slot), which performs a decided swing's deferred draws
+ *                  after the deferred hurt handler.  A fixture that drives
+ *                  bt_melee_step directly MUST drain a flush too (see melee_frame()
+ *                  in tests/test_brotato_weapon_melee.cpp, which calls the
+ *                  whole-array bt_melee_flush wrapper), exactly like the ranged
+ *                  module's ranged_frame().
  *   define BT_WEAPON_MELEE_HOOKS so bt_weapon_melee_slot_reset/move/erase are
  *   emitted and dispatched by bt_weapon_rt_*.
  *
@@ -446,7 +462,13 @@ BT_HD static void bt_melee_anim(BT_DEVICE const BtState* s, int slot, int anim,
         int out_f = bt_melee_frames(atk * 0.5f);
         int hit_start = rec_f + 1;
         int hit_end = hit_start + out_f + 1;
-        int swing_end = hit_end + back_f;
+        /* +1 for the FINAL yield-resume frame, like every other leg boundary:
+         * the back tween's completion frame still renders the leg's end pose
+         * (the engine holds sprite x 24 on rows 211 AND 212 of the Knight
+         * capture) and the coroutine's set_shooting(false) lands one frame after
+         * that (row 213).  Without the +1 the swing cleared one frame early once
+         * the render moved onto the advanced clock. */
+        int swing_end = hit_end + back_f + 1;
         float half_dur = atk * 0.5f;
         if (t < (float)rec_f) {
             *px = bt_melee_ease_expo_out(sx, -rl, bt_melee_elapsed((int)t), rec);
@@ -477,7 +499,8 @@ BT_HD static void bt_melee_anim(BT_DEVICE const BtState* s, int slot, int anim,
     int hit_start = rec_f + 1;
     int out2_start = hit_start + shd_f + 1;
     int hit_end = out2_start + shd_f + 1;
-    int swing_end = hit_end + back_f;
+    /* Final yield-resume frame, as in the thrust branch above. */
+    int swing_end = hit_end + back_f + 1;
     float side_a, side_b, angle_a, angle_b;
     if (bt_melee_facing_right(s->wpn_melee_rot[slot])) {
         side_a = -side_range; side_b = side_range;
@@ -836,7 +859,18 @@ BT_HD static int bt_melee_hit_enemy(BT_DEVICE BtState* s, int slot, unsigned sho
     return break_gold;
 }
 
-/* Begin one swing (weapon.gd shoot + MeleeWeapon.shoot). */
+/* Begin one swing (weapon.gd shoot + MeleeWeapon.shoot), split around the
+ * deferral.  weapon.gd:192-195 calls `call_deferred("deferred_shoot")` for
+ * EVERY Weapon, so a melee swing's two RNG draws -- update_current_spread's
+ * accuracy spread (weapon.gd:344-346) and get_next_cooldown (weapon.gd:315) --
+ * belong to the frame's MessageQueue flush, AFTER the deferred hurt handler
+ * (player.gd:302/440) that flush_queries queued first (scene_tree.cpp:603-611).
+ * This function runs in the _physics_process pass (bt_melee_step): it decides
+ * everything the render/hit state needs and computes the BASE rotation (the
+ * target angle the pass itself resolved, weapon.gd:206-221), leaving it
+ * SPREAD-LESS; bt_melee_flush then adds the spread and re-draws the cooldown,
+ * re-reading the stats as the source's shoot() does.  `count` is the dense
+ * weapon count of the step, used for the attach origin. */
 BT_HD static void bt_melee_begin_swing(BT_DEVICE BtState* s, int slot, int count,
                                        unsigned short wid,
                                        BT_THREAD const BtPlayerWeaponStats* st,
@@ -851,21 +885,25 @@ BT_HD static void bt_melee_begin_swing(BT_DEVICE BtState* s, int slot, int count
         if (n > 0) (void)bt_wfx_reload_turrets(s, fr, n);
     }
 
-    s->wpn_melee_shots[slot]++;
-
     float ox, oy;
     bt_melee_origin(s, count, slot, G, &ox, &oy);
     unsigned short tgt = s->wpn_melee_target[slot];
+    /* the swing remembers the NODE it started on (weapon.gd:247 sets
+     * _current_target at the same _physics_process pass that fires the swing). */
+    s->wpn_melee_target_uid[slot] = (tgt != BT_MELEE_NO_TARGET && tgt < BT_MAX)
+                                  ? bt_object_uid(s, tgt) : 0u;
     float phi, dist;
     if (tgt != BT_MELEE_NO_TARGET && tgt < BT_MAX && s->ealive[tgt]) {
-        float spread = bt_wfx_accuracy_spread(s, st->accuracy);
-        phi = bt_atan2f(s->ey[tgt] - oy, s->ex[tgt] - ox) + spread;
+        /* base rotation (the _physics_process pass's get_direction_and_calculate_
+         * target): the target angle WITHOUT the spread, which the flush adds. */
+        phi = bt_atan2f(s->ey[tgt] - oy, s->ex[tgt] - ox);
         dist = bt_v2dist(bt_v2(ox, oy), bt_v2(s->ex[tgt], s->ey[tgt]));
     } else {
         phi = s->wpn_melee_facing[slot] ? 0.0f : BT_PI;
         dist = (float)st->max_range;
     }
     s->wpn_melee_rot[slot] = phi;
+    s->wpn_melee_shoot_dir[slot] = phi;   /* weapon.gd:359's shoot()-time direction */
     s->wpn_melee_attack_id[slot] += 1u;
 
     float atk_spd = st->atk_spd;
@@ -894,14 +932,69 @@ BT_HD static void bt_melee_begin_swing(BT_DEVICE BtState* s, int slot, int count
     s->wpn_melee_t[slot] = 0.0f;
     s->wpn_melee_phase[slot] = 1;
 
-    s->wpn_cd[slot] = bt_wfx_next_cooldown(s, st->cooldown, st->additional_cd_every,
-                                           (int)s->wpn_melee_shots[slot], count, 0,
-                                           st->additional_cd_multiplier);
+    /* weapon.gd:192-194 call_deferred("deferred_shoot"): the swing is decided
+     * here but its draws (and _nb_shots_taken) run in this frame's flush. */
+    s->wpn_melee_pending[slot] = 1;
 
     /* MeleeWeapon.shoot flips next_attack_type after the swing starts. */
     if (st->alternate_attack_type)
         s->wpn_melee_atk[slot] = (s->wpn_melee_atk[slot] == BT_MELEE_SWEEP)
                                  ? BT_MELEE_THRUST : BT_MELEE_SWEEP;
+}
+
+/* One slot's deferred swing draws, if that slot DECIDED to swing this step
+ * (bt_melee_step set wpn_melee_pending).  The frame's single flush walks the
+ * slots in order and calls this per slot (bt_core_step), so a RANGED copy that
+ * also decided in this frame draws in its OWN slot position -- the source's
+ * single node-order FIFO, whose Weapon nodes are direct children of the
+ * container in acquisition order (player.gd:376-390) and therefore follow the
+ * dense slot order.  The draws: weapon.gd:294 `_nb_shots_taken += 1`, then
+ * weapon.gd:344-346 update_current_spread's spread on the base rotation the
+ * _physics_process pass set (wpn_melee_rot), then weapon.gd:315
+ * `_current_cooldown = get_next_cooldown()` -- the LAST draw of shoot().  The
+ * per-copy stats are re-read here, as the source's shoot() reads current_stats.
+ *
+ * The spread is applied only when the swing's target was live (the condition
+ * bt_melee_begin_swing branched on; it also gates whether the old inline form
+ * drew at all), reproducing the exact stream position the source has. */
+BT_HD static void bt_melee_flush_slot(BT_DEVICE BtState* s, int slot) {
+    unsigned short wid;
+    BtPlayerWeaponStats st;
+    if (slot < 0 || slot >= BT_SLOTS) return;
+    if (!s->wpn_melee_pending[slot]) return;
+    s->wpn_melee_pending[slot] = 0;
+    wid = s->wpn_id[slot];
+    if (wid == BT_WEAPON_NONE || wid >= BT_NWEAPONS) return;
+    if (BT_WEAPONS[wid].kind != BT_WEAPON_KIND_MELEE) return;
+    if (!bt_weapon_stats(s, slot, &st)) return;
+    if (st.kind != BT_WEAPON_KIND_MELEE) return;
+    s->wpn_melee_shots[slot]++;
+    {
+        unsigned short tgt = s->wpn_melee_target[slot];
+        if (tgt != BT_MELEE_NO_TARGET && tgt < BT_MAX && s->ealive[tgt])
+            s->wpn_melee_spread[slot] = bt_wfx_accuracy_spread(s, st.accuracy);
+        else
+            s->wpn_melee_spread[slot] = 0.0f;
+    }
+    s->wpn_cd[slot] = bt_wfx_next_cooldown(s, st.cooldown, st.additional_cd_every,
+                                           (int)s->wpn_melee_shots[slot], (int)s->wpn_count, 0,
+                                           st.additional_cd_multiplier);
+}
+
+/* The frame's MessageQueue::flush, player-melee half.  weapon.gd:192-195 defers
+ * EVERY Weapon (the shared base class), so these draws run in the frame flush
+ * after the deferred hurt handlers -- the same single FIFO (scene_tree.cpp:
+ * 603-611) that runs unit.gd:610-611's hurt first because flush_queries queued
+ * it before iteration ever ran a _physics_process, so player.gd:302's dodge
+ * randf and player.gd:440's hurt-sound pick precede this swing's two draws.
+ * Whole-array form for fixtures that drive the module directly; bt_core_step
+ * runs the slot-ordered pass (ranged + melee per slot) itself so a mixed
+ * loadout interleaves exactly as the source's node-order FIFO does. */
+BT_HD static void bt_melee_flush(BT_DEVICE BtState* s) {
+    int count = (int)s->wpn_count;
+    if (count <= 0) return;
+    if (count > BT_SLOTS) count = BT_SLOTS;
+    for (int slot = 0; slot < count; slot++) bt_melee_flush_slot(s, slot);
 }
 
 /* ---------------------------------------------------------------------------
@@ -919,6 +1012,13 @@ BT_HD static void bt_melee_reset(BT_DEVICE BtState* s) {
         s->wpn_melee_atkdist[i] = 0.0f;
         s->wpn_melee_rot[i] = 0.0f;
         s->wpn_melee_tdist[i] = 0.0f;
+        s->wpn_melee_scan_cx[i] = 0.0f;
+        s->wpn_melee_scan_cy[i] = 0.0f;
+        s->wpn_melee_scan_ang[i] = 0.0f;
+        s->wpn_melee_scan_ox[i] = 0.0f;
+        s->wpn_melee_scan_oy[i] = 0.0f;
+        s->wpn_melee_scan_phi[i] = 0.0f;
+        s->wpn_melee_scan_pend[i] = 0;
         s->wpn_melee_target[i] = (unsigned short)BT_MELEE_NO_TARGET;
         s->wpn_melee_attack_id[i] = 0u;
         s->wpn_melee_shots[i] = 0;
@@ -1001,6 +1101,13 @@ BT_HD static void bt_weapon_melee_slot_move(BT_DEVICE BtState* s, int from, int 
     s->wpn_melee_atkdist[to] = s->wpn_melee_atkdist[from];
     s->wpn_melee_rot[to] = s->wpn_melee_rot[from];
     s->wpn_melee_tdist[to] = s->wpn_melee_tdist[from];
+    s->wpn_melee_scan_cx[to] = s->wpn_melee_scan_cx[from];
+    s->wpn_melee_scan_cy[to] = s->wpn_melee_scan_cy[from];
+    s->wpn_melee_scan_ang[to] = s->wpn_melee_scan_ang[from];
+    s->wpn_melee_scan_ox[to] = s->wpn_melee_scan_ox[from];
+    s->wpn_melee_scan_oy[to] = s->wpn_melee_scan_oy[from];
+    s->wpn_melee_scan_phi[to] = s->wpn_melee_scan_phi[from];
+    s->wpn_melee_scan_pend[to] = s->wpn_melee_scan_pend[from];
     s->wpn_melee_target[to] = s->wpn_melee_target[from];
     s->wpn_melee_attack_id[to] = s->wpn_melee_attack_id[from];
     s->wpn_melee_shots[to] = s->wpn_melee_shots[from];
@@ -1025,7 +1132,17 @@ BT_HD static void bt_weapon_melee_slot_erase(BT_DEVICE BtState* s, int slot) {
     s->wpn_melee_maxrange[slot] = 0.0f;
     s->wpn_melee_atkdist[slot] = 0.0f;
     s->wpn_melee_rot[slot] = 0.0f;
+    s->wpn_melee_spread[slot] = 0.0f;
+    s->wpn_melee_shoot_dir[slot] = 0.0f;
+    s->wpn_melee_target_uid[slot] = 0u;
     s->wpn_melee_tdist[slot] = 0.0f;
+    s->wpn_melee_scan_cx[slot] = 0.0f;
+    s->wpn_melee_scan_cy[slot] = 0.0f;
+    s->wpn_melee_scan_ang[slot] = 0.0f;
+    s->wpn_melee_scan_ox[slot] = 0.0f;
+    s->wpn_melee_scan_oy[slot] = 0.0f;
+    s->wpn_melee_scan_phi[slot] = 0.0f;
+    s->wpn_melee_scan_pend[slot] = 0;
     s->wpn_melee_target[slot] = (unsigned short)BT_MELEE_NO_TARGET;
     s->wpn_melee_attack_id[slot] = 0u;
     s->wpn_melee_shots[slot] = 0;
@@ -1070,6 +1187,207 @@ BT_HD static void bt_weapon_melee_wave_begin_slot(BT_DEVICE BtState* s, int slot
 /* ---------------------------------------------------------------------------
  * One step over every melee slot.
  * ------------------------------------------------------------------------- */
+/* Apply ONE melee hit for `slot` on enemy slot `j`, re-reading the weapon's
+ * stats, effect rows, origin and rotation at call time -- the source's deferred
+ * handler reads the live state, not a detection-time snapshot.  Returns the
+ * break-on-hit gold (>0 means the weapon wants to break). */
+BT_HD static int bt_melee_apply_hit(BT_DEVICE BtState* s, int slot, int j, int count) {
+    unsigned short wid = s->wpn_id[slot];
+    BtPlayerWeaponStats st;
+    BT_CONST_PTR(BtWeaponGeom) G;
+    BT_CONST_PTR(unsigned short) fx_rows;
+    int n_effs;
+    float ox, oy, phi;
+    if (slot < 0 || slot >= BT_SLOTS) return 0;
+    if (wid == BT_WEAPON_NONE || wid >= BT_NWEAPONS) return 0;
+    if (BT_WEAPONS[wid].kind != BT_WEAPON_KIND_MELEE) return 0;
+    if (!bt_weapon_stats(s, slot, &st)) return 0;
+    if (j < 0 || j >= BT_MAX || !s->ealive[j]) return 0;
+    G = &BT_WEAPON_GEOM[BT_WEAPONS[wid].geom];
+    bt_melee_origin(s, count, slot, G, &ox, &oy);
+    /* the knockback uses the SHOT-time rotation (weapon.gd:359), not the one
+     * the swing has re-aimed to since. */
+    phi = s->wpn_melee_shoot_dir[slot];
+    n_effs = (int)BT_WEAPONS[wid].fx_count;
+    if (n_effs > BT_MELEE_MAX_FX) n_effs = BT_MELEE_MAX_FX;
+    fx_rows = &BT_WEAPON_EFF_INDEX[0];
+    if (n_effs > 0 && (int)BT_WEAPONS[wid].fx_first < BT_NWEAPON_EFF_INDEX)
+        fx_rows = &BT_WEAPON_EFF_INDEX[(int)BT_WEAPONS[wid].fx_first];
+    return bt_melee_hit_enemy(s, slot, wid, &st, j, ox, oy, phi,
+                              fx_rows, s->wpn_fxcurse[slot], n_effs);
+}
+
+/* Queue one detected overlap for the NEXT frame's flush.  Returns 0 when the
+ * queue is full, in which case the caller applies the hit immediately: a
+ * bounded timing degradation beats dropping a hit. */
+BT_HD static int bt_melee_queue_hit(BT_DEVICE BtState* s, int slot, unsigned int uid) {
+    if (s->mhit_n >= BT_MELEE_MHIT_MAX) return 0;
+    s->mhit_uid[s->mhit_n] = (unsigned short)uid;
+    s->mhit_slot[s->mhit_n] = (unsigned char)slot;
+    s->mhit_stamp[s->mhit_n] = s->ticks;
+    s->mhit_n++;
+    return 1;
+}
+
+/* The frame's MessageQueue flush, weapon-hit half.  Entries queued in an
+ * earlier frame run now, after that frame's deferred hurt handler and before
+ * that frame's shot draws; entries queued in THIS frame wait for the next one
+ * (unit.gd:610-611 defers the Hurtbox handler, so an overlap damages one frame
+ * after it is seen).  */
+BT_HD static void bt_melee_mhit_drain(BT_DEVICE BtState* s) {
+    unsigned char n = s->mhit_n;
+    unsigned char kept = 0;
+    int count = (int)s->wpn_count;
+    unsigned char k;
+    if (n == 0) return;
+    for (k = 0; k < n; k++) {
+        int slot, j = -1, e;
+        unsigned int uid;
+        if (s->mhit_stamp[k] >= s->ticks) {          /* queued this frame */
+            s->mhit_uid[kept] = s->mhit_uid[k];
+            s->mhit_slot[kept] = s->mhit_slot[k];
+            s->mhit_stamp[kept] = s->mhit_stamp[k];
+            kept++;
+            continue;
+        }
+        slot = (int)s->mhit_slot[k];
+        uid = (unsigned int)s->mhit_uid[k];
+        if (slot < count) {
+            for (e = bt_enemy_next(s, 0, 1); e < (int)s->e_used; e = bt_enemy_next(s, e + 1, 1)) {
+                if (s->ealive[e] && bt_object_uid(s, e) == uid) { j = e; break; }
+            }
+        }
+        if (j >= 0) {
+            int bg = bt_melee_apply_hit(s, slot, j, count);
+            if (bg > 0) {
+                bt_loot_spawn_gold(s, (float)bg, s->ex[j], s->ey[j], 1);
+                bt_combat_audio_weapon_break(s);
+                bt_weapon_remove(s, slot);
+                count = (int)s->wpn_count;
+            }
+        }
+    }
+    s->mhit_n = kept;
+}
+
+/* weapon.gd:181-185 -- `_physics_process` re-aims EVERY frame, and because the
+ * Player's process runs before this frame's enemy motion in the engine's tree
+ * walk, the angle it stores uses the positions the frame BEGINS with.  During a
+ * swing it takes get_direction() (weapon.gd:256-262), which reads the STORED
+ * swing target `_current_target` -- NOT a fresh nearest-target pick -- and adds
+ * the swing's `_current_shoot_spread`; when that target is gone it holds the
+ * current rotation (also the `_targets_in_range.size() == 0` branch of
+ * get_direction_and_calculate_target, weapon.gd:243-247).
+ *
+ * Measured (retail Knight, dagger 179-181): the game's weapon rotates
+ * 1.603395 -> 1.639401 -> 1.637738 rad during one thrust, and the core matched
+ * the game's positions only while it froze the angle at the swing start; the
+ * frozen 1.37237 miss-set the hitbox by 0.23 rad and made the core miss the
+ * enemy the game killed at tick 267.  This is the pre-enemy-motion entry point,
+ * so the angle is the frame-START one the source used. */
+BT_HD static void bt_melee_reaim_frame(BT_DEVICE BtState* s) {
+    if ((int)s->wpn_count <= 0) return;
+    for (int slot = 0; slot < (int)s->wpn_count && slot < BT_SLOTS; slot++) {
+        if (!s->wpn_melee_shooting[slot]) continue;
+        unsigned short wid = s->wpn_id[slot];
+        if (wid == BT_WEAPON_NONE || wid >= BT_NWEAPONS) continue;
+        if (BT_WEAPONS[wid].kind != BT_WEAPON_KIND_MELEE) continue;
+        BtPlayerWeaponStats st;
+        if (!bt_weapon_stats(s, slot, &st)) continue;
+        if (st.kind != BT_WEAPON_KIND_MELEE) continue;
+        BT_CONST_PTR(BtWeaponGeom) G = &BT_WEAPON_GEOM[BT_WEAPONS[wid].geom];
+        /* weapon.gd:256-258 gates on `is_instance_valid(_current_target[0])`,
+         * NOT on the target being alive: a unit that dies keeps its node (and
+         * its global_position) until the pool frees it, so the swing KEEPS
+         * turning toward the corpse.  The core's identity for that is the
+         * source-object uid taken at the swing start -- a recycled slot is a
+         * DIFFERENT node and must not be tracked.  Measured (retail Knight,
+         * rows 263-269): the stored target dies at 263 and the game's weapon
+         * rotation keeps updating 0.14172 -> 0.12764 -> ... -> -0.60064 toward
+         * the corpse; the core held 0.14172 and its swing then missed the
+         * enemy the game killed at row 267. */
+        unsigned short tgt = s->wpn_melee_target[slot];
+        if (tgt == BT_MELEE_NO_TARGET || tgt >= BT_MAX) continue;
+        unsigned int uid = bt_object_uid(s, tgt);
+        if (uid == 0u || uid != s->wpn_melee_target_uid[slot]) continue;
+        float ox, oy;
+        bt_melee_origin(s, (int)s->wpn_count, slot, G, &ox, &oy);
+        s->wpn_melee_rot[slot] = bt_atan2f(s->ey[tgt] - oy, s->ex[tgt] - ox)
+                               + s->wpn_melee_spread[slot];
+    }
+}
+
+/* One slot's overlap scan against the pose (ox, oy, phi, rot) it rendered.
+ * Split out of bt_melee_step so the scan can run a frame later, on the frame
+ * AFTER the pose was rendered -- see wpn_melee_scan_* in brotato_state.h for the
+ * measured engine timing.  Returns 1 when the weapon broke (the caller owns the
+ * removal and its loop index). */
+BT_HD static int bt_melee_scan_slot(BT_DEVICE BtState* s, int slot,
+                                    float cx, float cy, float ang,
+                                    float ox, float oy, float phi) {
+    if (slot < 0 || slot >= BT_SLOTS) return 0;
+    unsigned short wid = s->wpn_id[slot];
+    if (wid >= BT_NWEAPONS) return 0;
+    if (BT_WEAPONS[wid].kind != BT_WEAPON_KIND_MELEE) return 0;
+    BtPlayerWeaponStats st;
+    if (!bt_weapon_stats(s, slot, &st)) return 0;
+    BT_CONST_PTR(BtWeaponGeom) G = &BT_WEAPON_GEOM[BT_WEAPONS[wid].geom];
+    int n_effs = (int)BT_WEAPONS[wid].fx_count;
+    if (n_effs > BT_MELEE_MAX_FX) n_effs = BT_MELEE_MAX_FX;
+    BT_CONST_PTR(unsigned short) fx_rows = &BT_WEAPON_EFF_INDEX[0];
+    if (n_effs > 0 && (int)BT_WEAPONS[wid].fx_first < BT_NWEAPON_EFF_INDEX)
+        fx_rows = &BT_WEAPON_EFF_INDEX[(int)BT_WEAPONS[wid].fx_first];
+    BT_DEVICE const float* fx_curse = s->wpn_fxcurse[slot];
+
+    int break_slot = 0;
+    for (int j = bt_enemy_next(s, 0, 1); j < (int)s->e_used; j = bt_enemy_next(s, j + 1, 1)) {
+        /* Neutral trees are hitbox targets too: the swing's Hitbox is an
+         * Area2D on layer 4 and every tree's Hurtbox monitors mask 1032
+         * (neutral.tscn), so a tree inside the swing takes the hit --
+         * Unit.take_damage runs for it (killed_something -> the weapon's
+         * on_killed_something, heal_on_kill, gold_on_crit_kill) and the
+         * NEUTRAL-specific part (hit tally / one_shot_trees /
+         * number_of_hits_before_dying / tree_turrets) is resolved by the
+         * shared primitive through bt_neutral_resolve_hit, exactly like
+         * an explosion hit. */
+        if (!s->ealive[j]) continue;
+        if (s->e_charmed[j]) continue;   /* skip charmed BEFORE any RNG */
+        /* Per-swing hit gate on the source-OBJECT identity (the
+         * weapon.gd ignored_objects equivalent), NOT the reusable live
+         * slot: a fresh node in a recycled actor slot is a new target,
+         * while the same node is never hit twice in one swing.  uid 0 is
+         * the source-identity-overflow sentinel and cannot be gated. */
+        unsigned int eid = bt_object_uid(s, j);
+        if (eid != 0u && (s->wpn_melee_hit[slot][eid >> 5] & (1u << (eid & 31u))))
+            continue;
+        BT_CONST_PTR(BtBodyPhysics) B = bt_kgeom(s, j);
+        float hx = s->ex[j] + B->hurt_x, hy = s->ey[j] + B->hurt_y;
+        int hit;
+        if (G->shape == BT_WEAPON_SHAPE_CIRCLE)
+            hit = bt_circle_overlap(bt_v2(cx, cy), G->hit_circle_r,
+                                    bt_v2(hx, hy), B->hurt_radius);
+        else
+            hit = bt_melee_rect_hits_circle(cx, cy, ang,
+                                            G->hit_rect_hx, G->hit_rect_hy,
+                                            hx, hy, B->hurt_radius);
+        if (!hit) continue;
+        if (eid != 0u) s->wpn_melee_hit[slot][eid >> 5] |= (1u << (eid & 31u));
+        /* unit.gd:610-611 defers the Hurtbox handler, so the damage is
+         * delivered by the NEXT frame's flush (bt_melee_mhit_drain), not
+         * here.  The per-swing gate above is still set now, so the same
+         * unit is never queued twice for one swing. */
+        if (!bt_melee_queue_hit(s, slot, eid)) {
+            int bg = bt_melee_hit_enemy(s, slot, wid, &st, j, ox, oy, phi,
+                                        fx_rows, fx_curse, n_effs);
+            if (bg > 0) {
+                bt_loot_spawn_gold(s, (float)bg, s->ex[j], s->ey[j], 1);
+                break_slot = 1;
+            }
+        }
+    }
+    return break_slot;
+}
+
 BT_HD static void bt_melee_step(BT_DEVICE BtState* s, int player_moving, float move_dir_x) {
     if ((int)s->wpn_count <= 0) return;
     int can_move_attack = bt_melee_can_move_attack(s);
@@ -1108,10 +1426,13 @@ BT_HD static void bt_melee_step(BT_DEVICE BtState* s, int player_moving, float m
          * scene/main/scene_tree.cpp:609), i.e. before the frame's idle step and
          * before the idle-mode Tween step (scene_tree.cpp:666-667).  So shoot()
          * and the tween's FIRST step land in the frame of the should_shoot
-         * decision: this tick renders wpn_melee_t = 0 (the idle pose, which is
-         * exactly the swing's t = 0 pose, so nothing changes visually or for the
-         * hitbox -- it is still disabled) and t = 1 is the NEXT tick, which is
-         * the pose the engine's frame-start holds then. */
+         * decision, and that frame already renders the t = 1 pose -- the tween
+         * has stepped once inside it.  MEASURED against the pinned engine dump
+         * (nv_tmp/knight_diag/rng2_enemy_diag.jsonl, weapon 0 of the Knight
+         * capture): row 172, the shot frame, holds sprite x 6.857381, which is
+         * this module's t = 1 pose; the t = 0 idle pose (sprite x 24) is never
+         * rendered inside a swing.  The render therefore runs on the ADVANCED
+         * clock (see the frame-phase note at the render below). */
         if (!s->wpn_melee_shooting[slot]) {
             if (s->wpn_cd[slot] > 0.0f) {
                 s->wpn_cd[slot] -= 1.0f;
@@ -1124,7 +1445,20 @@ BT_HD static void bt_melee_step(BT_DEVICE BtState* s, int player_moving, float m
             int has = bt_melee_pick_target(s, ox, oy, (float)st.min_range, detect, &tgt, &tdist);
             s->wpn_melee_target[slot] = tgt;
             s->wpn_melee_tdist[slot] = tdist;
-            int in_range = has && (tdist <= (float)st.max_range + BT_MELEE_RANGE_PROBE);
+            /* weapon.gd:268-291 should_shoot, shared by melee and ranged: the
+             * band test is `Utils.is_between(_current_target[1], min_range,
+             * max_range + 50)`, and `is_between(number: int, min_value: int,
+             * max_value: int)` declares its arguments INT, so GDScript narrows
+             * the float distance toward zero before comparing.  A target at
+             * 250.196 px inside a max_range 200 band therefore compares as
+             * `250 <= 250` and FIRES.  The ranged path already reproduces this
+             * with a C int cast (brotato_weapon_ranged.h:630-640, verified
+             * against the pinned engine); the melee path was still comparing
+             * floats, which delayed the first Knight swing by one frame
+             * (measured: game fires at tick 172, the core at 173, with the
+             * game's logged _current_target[1] = 250.195923). */
+            int in_range = has && (int)tdist >= (int)st.min_range &&
+                           (int)tdist <= (int)((float)st.max_range + BT_MELEE_RANGE_PROBE);
             if (s->wpn_cd[slot] <= 0.0f && (!player_moving || can_move_attack) && in_range) {
                 s->wpn_melee_shooting[slot] = 1;
                 bt_melee_begin_swing(s, slot, count, wid, &st, G);
@@ -1140,9 +1474,24 @@ BT_HD static void bt_melee_step(BT_DEVICE BtState* s, int player_moving, float m
 
         /* Render the current swing frame (wpn_melee_t = whole frames since the
          * swing began), apply its hits, then advance one frame.  phase 0 means
-         * the swing is over. */
+         * the swing is over.
+         *
+         * FRAME PHASE (measured against the pinned engine): the pose, phase and
+         * hitbox flag a frame renders are the ones at the clock value this loop
+         * LEAVES in wpn_melee_t at the end of that frame, so the clock is
+         * advanced BEFORE the render.  The tween's first step lands inside the
+         * very frame that starts the swing and inside each later leg's start
+         * frame, so those frames already hold the advanced pose: the engine's
+         * row 172 (the shot frame, weapon 0) sits at sprite x 6.857381, which is
+         * this module's t = 1 pose, not the t = 0 idle pose, and row 180 (the
+         * out leg's first moving frame) at 68.277115, this module's t = 9.  With
+         * the advance after the render instead, every rendered pose lagged the
+         * engine by exactly one frame (429 of 477 swing frames of the Knight
+         * capture, the hitbox included).  The advance still runs only for a slot
+         * that is shooting -- the idle guard above continues before this. */
         float px, py, rot; int hit_on, phase;
         int prev_phase = (int)s->wpn_melee_phase[slot];
+        s->wpn_melee_t[slot] += 1.0f;
         bt_melee_anim(s, slot, (int)s->wpn_melee_anim[slot], G, &px, &py, &rot, &hit_on, &phase);
         s->wpn_melee_phase[slot] = (unsigned char)phase;
         s->wpn_melee_hit_on[slot] = (unsigned char)hit_on;
@@ -1167,80 +1516,58 @@ BT_HD static void bt_melee_step(BT_DEVICE BtState* s, int player_moving, float m
             float hoy = G->hit_y - G->sprite_y;
             float lx = px + (bt_cosf(rot) * hox - bt_sinf(rot) * hoy);
             float ly = py + (bt_sinf(rot) * hox + bt_cosf(rot) * hoy);
-            float cx = ox + (sc * lx - ss * ly);
-            float cy = oy + (ss * lx + sc * ly);
-            float ang = phi + rot;
-
-            int break_slot = 0;
-            for (int j = bt_enemy_next(s, 0, 1); j < (int)s->e_used; j = bt_enemy_next(s, j + 1, 1)) {
-                /* Neutral trees are hitbox targets too: the swing's Hitbox is an
-                 * Area2D on layer 4 and every tree's Hurtbox monitors mask 1032
-                 * (neutral.tscn), so a tree inside the swing takes the hit --
-                 * Unit.take_damage runs for it (killed_something -> the weapon's
-                 * on_killed_something, heal_on_kill, gold_on_crit_kill) and the
-                 * NEUTRAL-specific part (hit tally / one_shot_trees /
-                 * number_of_hits_before_dying / tree_turrets) is resolved by the
-                 * shared primitive through bt_neutral_resolve_hit, exactly like
-                 * an explosion hit. */
-                if (!s->ealive[j]) continue;
-                if (s->e_charmed[j]) continue;   /* skip charmed BEFORE any RNG */
-                /* Per-swing hit gate on the source-OBJECT identity (the
-                 * weapon.gd ignored_objects equivalent), NOT the reusable live
-                 * slot: a fresh node in a recycled actor slot is a new target,
-                 * while the same node is never hit twice in one swing.  uid 0 is
-                 * the source-identity-overflow sentinel and cannot be gated. */
-                unsigned int eid = bt_object_uid(s, j);
-                if (eid != 0u && (s->wpn_melee_hit[slot][eid >> 5] & (1u << (eid & 31u))))
-                    continue;
-                BT_CONST_PTR(BtBodyPhysics) B = bt_kgeom(s, j);
-                float hx = s->ex[j] + B->hurt_x, hy = s->ey[j] + B->hurt_y;
-                int hit;
-                if (G->shape == BT_WEAPON_SHAPE_CIRCLE)
-                    hit = bt_circle_overlap(bt_v2(cx, cy), G->hit_circle_r,
-                                            bt_v2(hx, hy), B->hurt_radius);
-                else
-                    hit = bt_melee_rect_hits_circle(cx, cy, ang,
-                                                    G->hit_rect_hx, G->hit_rect_hy,
-                                                    hx, hy, B->hurt_radius);
-                if (!hit) continue;
-                if (eid != 0u) s->wpn_melee_hit[slot][eid >> 5] |= (1u << (eid & 31u));
-                int bg = bt_melee_hit_enemy(s, slot, wid, &st, j, ox, oy, phi,
-                                            fx_rows, fx_curse, n_effs);
-                if (bg > 0) {
-                    /* break_on_hit gold IS a coin: weapon.gd:462-464 emits
-                     * wanted_to_break(value2) -> player.gd:396-400
-                     * wanted_to_spawn_gold -> main.gd:593-600 spawn_gold.  (Only
-                     * the crit-kill gold above is a direct credit.) */
-                    bt_loot_spawn_gold(s, (float)bg, s->ex[j], s->ey[j], 1);
-                    break_slot = 1;
-                }
-            }
-            if (break_slot) {
-                /* player.gd:395-408 on_weapon_wanted_to_break, in source order:
-                 * the gold dropped above (wanted_to_spawn_gold) comes FIRST, then
-                 * the weapon is removed/compacted, then exactly ONE breaking-
-                 * sounds pick plays on the main SoundManager with always_play
-                 * while the copy is still live (the node is only queue_free'd
-                 * after).  So the sound belongs here at the real break site,
-                 * never inside the generic bt_weapon_remove.
-                 * Removal compacts EVERY later copy down one slot: re-enter the
-                 * SAME index (now the next copy) so it is neither skipped nor
-                 * double-processed, and never keep using the removed copy's
-                 * rows/stats (the loop body re-reads wid/st/G/fx). */
-                bt_combat_audio_weapon_break(s);
-                bt_weapon_remove(s, slot);
-                slot--;
-                continue;
-            }
+            s->wpn_melee_scan_cx[slot] = ox + (sc * lx - ss * ly);
+            s->wpn_melee_scan_cy[slot] = oy + (ss * lx + sc * ly);
+            s->wpn_melee_scan_ang[slot] = phi + rot;
+            s->wpn_melee_scan_ox[slot] = ox;
+            s->wpn_melee_scan_oy[slot] = oy;
+            s->wpn_melee_scan_phi[slot] = phi;
+            /* The overlap test itself runs at the FRONT of the next frame
+             * (bt_melee_scan_deferred), against this pose and the enemy bodies
+             * as they still stand there -- the engine's Area2D reports the pair
+             * one frame after the state that formed it.  See wpn_melee_scan_* in
+             * brotato_state.h for the measurement. */
+            s->wpn_melee_scan_pend[slot] = 1;
+        } else {
+            s->wpn_melee_scan_pend[slot] = 0;
         }
 
-        s->wpn_melee_t[slot] += 1.0f;
         if (phase == 0) {
             s->wpn_melee_shooting[slot] = 0;
             s->wpn_melee_anim[slot] = BT_MELEE_ANIM_IDLE;
             s->wpn_melee_phase[slot] = 0;
             s->wpn_melee_hit_on[slot] = 0;
             s->wpn_melee_t[slot] = 0.0f;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Deferred melee overlap scan: run the pending scans whose pose bt_melee_step
+ * stored on the PREVIOUS frame.  Called at the very front of bt_core_step, i.e.
+ * before the enemy pass moves the bodies, so the enemies still hold the positions
+ * the engine's physics server had when it formed the pair.  See wpn_melee_scan_*
+ * in brotato_state.h for the measurement that fixes this one-frame relation.
+ * ------------------------------------------------------------------------- */
+BT_HD static void bt_melee_scan_deferred(BT_DEVICE BtState* s) {
+    if ((int)s->wpn_count <= 0) return;
+    for (int slot = 0; slot < (int)s->wpn_count && slot < BT_SLOTS; slot++) {
+        if (!s->wpn_melee_scan_pend[slot]) continue;
+        s->wpn_melee_scan_pend[slot] = 0;
+        int brk = bt_melee_scan_slot(s, slot,
+                                     s->wpn_melee_scan_cx[slot], s->wpn_melee_scan_cy[slot],
+                                     s->wpn_melee_scan_ang[slot], s->wpn_melee_scan_ox[slot],
+                                     s->wpn_melee_scan_oy[slot], s->wpn_melee_scan_phi[slot]);
+        if (brk) {
+            /* player.gd:395-408 on_weapon_wanted_to_break, in source order: the
+             * gold dropped by the scan comes FIRST, then the weapon is removed
+             * and compacted, then exactly ONE breaking-sounds pick plays on the
+             * main SoundManager while the copy is still live.  The removal
+             * compacts every later copy down one slot, so re-enter the same
+             * index. */
+            bt_combat_audio_weapon_break(s);
+            bt_weapon_remove(s, slot);
+            slot--;
         }
     }
 }

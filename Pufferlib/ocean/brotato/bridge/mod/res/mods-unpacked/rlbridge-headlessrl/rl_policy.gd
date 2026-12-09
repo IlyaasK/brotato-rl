@@ -72,27 +72,21 @@ var schema_warned := false
 # legal_by_phase keys are "<phase>_<name>" (PolicyHarness's clause); the name is
 # cosmetic, the phase digit is what selects the ranges.
 const PHASE_NAMES := {0: "combat", 1: "shop", 2: "level_up"}
+const NATIVE_MASKED_LOGIT := -10000.0
+var _sbuf: StreamPeerBuffer = null
+var _rbuf: StreamPeerBuffer = null
+var _tcp: StreamPeerTCP = null
+var _tcp_ready := false
+var _tcp_port := 0
+var _gdnative = null
+var _gdnative_ready := false
 
 
-func load_artifact(artifact_path: String) -> Dictionary:
-	var script = load(POLICY_SCRIPT_PATH)
-	if script == null:
-		load_error = "policy script missing from the pack: %s" % POLICY_SCRIPT_PATH
-		return {"ok": false, "error": load_error}
-	policy = script.new()
-	var code: int = policy.load_artifact(artifact_path)
-	if code != OK:
-		load_error = str(policy.load_error)
-		return {"ok": false, "error": load_error, "code": code}
-	loaded = true
-	obs_size = policy.obs_size
-	actions = policy.actions
-	hidden = policy.hidden
-	layers = policy.layers
-	continuous = policy.continuous
-	metadata = policy.metadata
+func _parse_metadata_common(meta_dict: Dictionary, artifact_path: String) -> Dictionary:
+	metadata = meta_dict
 	mask_rules = {}
 	mask_selectors = []
+	mask_conditionals = []
 	var action_mask = metadata.get("action_mask")
 	if typeof(action_mask) == TYPE_DICTIONARY:
 		mask_phase_field = int(action_mask.get("phase_field_index", -1))
@@ -107,7 +101,6 @@ func load_artifact(artifact_path: String) -> Dictionary:
 							ranges.push_back([int(pair[0]), int(pair[1])])
 				mask_rules[str(key)] = ranges
 		var conds = action_mask.get("conditionals")
-		mask_conditionals = []
 		if typeof(conds) == TYPE_ARRAY:
 			for c in conds:
 				if typeof(c) != TYPE_DICTIONARY:
@@ -143,6 +136,12 @@ func load_artifact(artifact_path: String) -> Dictionary:
 					"phase": int(sel.get("phase", -1)),
 					"use": str(sel.get("use", "")),
 					"field_index": field_index})
+	var layout_meta = metadata.get("layout")
+	var combat_frame_skip := 1
+	var arch_name := ""
+	if typeof(layout_meta) == TYPE_DICTIONARY:
+		combat_frame_skip = max(1, int(layout_meta.get("combat_frame_skip", 1)))
+		arch_name = str(layout_meta.get("arch", ""))
 	return {
 		"ok": true,
 		"error": "",
@@ -151,13 +150,154 @@ func load_artifact(artifact_path: String) -> Dictionary:
 		"hidden": hidden,
 		"layers": layers,
 		"continuous": continuous,
+		"combat_frame_skip": combat_frame_skip,
+		"arch": arch_name,
 		"artifact": artifact_path
 	}
 
 
+func load_artifact_fast(artifact_path: String, so_path: String) -> Dictionary:
+	var f := File.new()
+	if not so_path.empty() and f.file_exists(so_path):
+		var global_art := ProjectSettings.globalize_path(artifact_path) if artifact_path.begins_with("res://") or artifact_path.begins_with("user://") else artifact_path
+		if f.open(artifact_path, File.READ) == OK:
+			var raw_txt := f.get_as_text()
+			f.close()
+			var parsed := JSON.parse(raw_txt)
+			if parsed.error == OK and typeof(parsed.result) == TYPE_DICTIONARY:
+				var doc: Dictionary = parsed.result
+				var lay = doc.get("layout")
+				if typeof(lay) == TYPE_DICTIONARY:
+					var cfg := ConfigFile.new()
+					cfg.set_value("general", "reloadable", false)
+					cfg.set_value("entry", "X11.64", so_path)
+					var glib := GDNativeLibrary.new()
+					glib.set_config_file(cfg)
+					var ns := NativeScript.new()
+					ns.library = glib
+					ns.set_class_name("BrotatoNativePolicy")
+					var inst = ns.new()
+					if inst != null:
+						var n_obs: int = int(inst.load_artifact(global_art, 1 if action_mode == "argmax" else 0, sample_seed))
+						if n_obs > 0:
+							_gdnative = inst
+							_gdnative_ready = true
+							loaded = true
+							obs_size = int(lay.get("obs_size", n_obs))
+							actions = int(lay.get("actions", 31))
+							hidden = int(lay.get("hidden", 256))
+							layers = int(lay.get("layers", 1))
+							continuous = bool(lay.get("continuous", false))
+							var meta_copy := doc.duplicate()
+							meta_copy.erase("tensors")
+							prints("RLBRIDGE: loaded in-process C++ GDNative policy ->", so_path)
+							return _parse_metadata_common(meta_copy, artifact_path)
+				var lay_arch := str(lay.get("arch", "")) if typeof(lay) == TYPE_DICTIONARY else ""
+				if lay_arch == "brotato_fast_v44" or lay_arch == "brotato_fast_v45" or lay_arch == "brotato_fast_v46":
+					load_error = "GDNative library failed to load %s artifact: %s" % [lay_arch, so_path]
+					return {"ok": false, "error": load_error}
+	elif f.file_exists(artifact_path) and f.open(artifact_path, File.READ) == OK:
+		var head_txt := f.get_as_text()
+		f.close()
+		if head_txt.find("\"brotato_fast_v44\"") >= 0 or head_txt.find("\"brotato_fast_v45\"") >= 0 or head_txt.find("\"brotato_fast_v46\"") >= 0:
+			load_error = "brotato_fast v44/v45/v46 requires GDNative library (set BROTATO_RL_POLICY_SO to build/libbrotato_rl_policy.so)"
+			return {"ok": false, "error": load_error}
+	return load_artifact(artifact_path)
+
+
+func load_artifact(artifact_path: String) -> Dictionary:
+	var script = load(POLICY_SCRIPT_PATH)
+	if script == null:
+		load_error = "policy script missing from the pack: %s" % POLICY_SCRIPT_PATH
+		return {"ok": false, "error": load_error}
+	policy = script.new()
+	var code: int = policy.load_artifact(artifact_path)
+	if code != OK:
+		load_error = str(policy.load_error)
+		return {"ok": false, "error": load_error, "code": code}
+	loaded = true
+	obs_size = policy.obs_size
+	actions = policy.actions
+	hidden = policy.hidden
+	layers = policy.layers
+	continuous = policy.continuous
+	return _parse_metadata_common(policy.metadata, artifact_path)
+
+
+func connect_native(port: int) -> bool:
+	_tcp_ready = false
+	_tcp_port = port
+	if port <= 0:
+		return false
+	_tcp = StreamPeerTCP.new()
+	var err := _tcp.connect_to_host("127.0.0.1", port)
+	if err != OK:
+		prints("RLBRIDGE: native policy_server connect error:", err)
+		return false
+	var deadline := OS.get_ticks_msec() + 2500
+	while OS.get_ticks_msec() < deadline:
+		var st := _tcp.get_status()
+		if st == StreamPeerTCP.STATUS_CONNECTED:
+			_tcp.set_no_delay(true)
+			_tcp_ready = true
+			prints("RLBRIDGE: connected to native policy_server on 127.0.0.1:%d" % port)
+			return true
+		if st == StreamPeerTCP.STATUS_ERROR or st == StreamPeerTCP.STATUS_NONE:
+			break
+		OS.delay_msec(5)
+	prints("RLBRIDGE: native policy_server connect timeout on port", port)
+	return false
+
+
 func reset() -> void:
-	if loaded and policy.has_method("reset"):
+	if _gdnative_ready and _gdnative != null:
+		_gdnative.reset()
+	if _tcp_ready and _tcp != null:
+		_tcp.put_u8(0)
+		_tcp.get_u8()
+	if loaded and policy != null and policy.has_method("reset"):
 		policy.reset()
+
+
+func _step_native(obs: PoolRealArray, mask: PoolByteArray) -> Dictionary:
+	if _sbuf == null:
+		_sbuf = StreamPeerBuffer.new()
+		_sbuf.big_endian = false
+		_rbuf = StreamPeerBuffer.new()
+		_rbuf.big_endian = false
+	_sbuf.resize(1 + obs_size * 4)
+	_sbuf.seek(0)
+	_sbuf.put_u8(1)
+	for i in range(obs_size):
+		_sbuf.put_float(obs[i])
+	var werr := _tcp.put_data(_sbuf.data_array)
+	if werr != OK:
+		return {"ok": false, "error": "native policy_server send failed (%d)" % werr}
+	var want_bytes := (actions + 1) * 4
+	var resp: Array = _tcp.get_data(want_bytes)
+	if int(resp[0]) != OK:
+		return {"ok": false, "error": "native policy_server recv failed (%d)" % int(resp[0])}
+	_rbuf.data_array = resp[1]
+	_rbuf.seek(0)
+	var logits := PoolRealArray()
+	var masked_logits := PoolRealArray()
+	logits.resize(actions)
+	masked_logits.resize(actions)
+	var best := 0
+	var best_val := -INF
+	for ai in range(actions):
+		var lv := _rbuf.get_float()
+		var eff := lv
+		if mask.size() != 0 and mask[ai] == 0:
+			eff = NATIVE_MASKED_LOGIT
+		logits[ai] = lv
+		masked_logits[ai] = eff
+		if eff > best_val:
+			best_val = eff
+			best = ai
+	var val := _rbuf.get_float()
+	return {"ok": true, "action": best, "logits": logits,
+		"masked_logits": masked_logits, "value": val}
 
 
 # Select the action mode and seed the dedicated sampler.  mod_main calls this
@@ -172,6 +312,8 @@ func configure(mode: String, seed_value: int) -> void:
 	# Two warm-up draws so the first decision is not a bare seed value.
 	_rng_next()
 	_rng_next()
+	if _gdnative_ready and _gdnative != null:
+		_gdnative.configure(1 if action_mode == "argmax" else 0, sample_seed)
 
 
 # One xorshift32 draw, masked to 32 bits at every step so the 64-bit GDScript
@@ -319,7 +461,7 @@ func legal_mask_for(obs: PoolRealArray) -> PoolByteArray:
 	return mask
 
 
-func step(obs: PoolRealArray) -> Dictionary:
+func step(obs: PoolRealArray, explicit_mask: PoolByteArray = PoolByteArray()) -> Dictionary:
 	if not loaded:
 		return {"ok": false, "error": load_error, "action": -1}
 	step_calls += 1
@@ -329,10 +471,29 @@ func step(obs: PoolRealArray) -> Dictionary:
 			schema_warned = true
 			prints("RLBRIDGE: policy not fed -", last_error)
 		return {"ok": false, "error": last_error, "action": -1}
-	var mask := legal_mask_for(obs)
+	var mask: PoolByteArray = explicit_mask if not explicit_mask.empty() else legal_mask_for(obs)
 	if not mask.empty():
 		masked_steps += 1
-	var result: Dictionary = policy.step(obs, mask)
+	if _gdnative_ready and _gdnative != null:
+		var gact: int = int(_gdnative.step_masked(obs, mask))
+		if gact < 0:
+			last_error = "gdnative step_masked failed"
+			return {"ok": false, "error": last_error, "action": -1}
+		step_ok += 1
+		last_error = ""
+		last_action = gact
+		last_value = float(_gdnative.get_last_value())
+		samples_drawn = int(_gdnative.get_samples_drawn())
+		return {
+			"ok": true,
+			"error": "",
+			"action": last_action,
+			"value": last_value,
+			"logits": PoolRealArray(),
+			"masked_logits": PoolRealArray(),
+			"sampled": action_mode == "sample"
+		}
+	var result: Dictionary = _step_native(obs, mask) if _tcp_ready else policy.step(obs, mask)
 	if not result.get("ok", false):
 		last_error = str(result.get("error", "unknown policy error"))
 		return {"ok": false, "error": last_error, "action": -1}

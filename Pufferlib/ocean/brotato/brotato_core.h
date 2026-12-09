@@ -245,16 +245,11 @@ using namespace metal;
 #define bt_sinf(x)     sinf(x)
 #endif
 
-/* MSL has no FP64 (brotato_rng.h BT_RNG_HAS_F64), so device code that must
- * reproduce an engine expression the engine itself evaluates in binary64
- * (Godot's `real_t` is float, but its GDScript operands and its libm calls are
- * double) can only do so where FP64 exists.  Guards the binary64 forms; the
- * float32 fallback is the documented Metal approximation. */
-#if defined(__METAL_VERSION__)
-#define BT_HAS_F64 0
-#else
-#define BT_HAS_F64 1
-#endif
+/* BT_HAS_F64 (FP64 availability: 0 on Metal, 1 elsewhere) is defined by
+ * brotato_physics_math.h, the lowest-level numeric-switch header: BtState's
+ * bt_decay_t edecay field width (brotato_state.h) depends on it, so it has to
+ * exist before the struct.  Every guard below therefore also covers the
+ * binary64 forms of the engine expressions this core transcribes. */
 
 /* 8-way movement table; diagonals pre-normalised by 1/sqrt(2). */
 BT_TABLE float BT_MOVE_X[BT_ACTIONS] = {0.0f, 0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
@@ -318,14 +313,15 @@ BT_HD static float bt_iframes(BT_DEVICE BtState* s, float dmg, float max_hp) {
  * rows) and stopped from 289.  The core's state for tick N corresponds to the
  * game's sample one iteration after the damage (the deferred
  * hurt_area_entered_deferred runs in the MessageQueue flush, after this frame's
- * snapshots), so the count kept here is one less than the number of double
- * decrements the Timer performs before time_left < 0.  A tick count is exact in
- * float32 for every window get_iframes can produce (<= 0.4 / BT_DT + 1). */
+ * snapshots), so the count kept here is one less than the decrements until
+ * time_left <= 0. Timer::is_stopped observes zero as stopped even though the
+ * timeout signal waits for < 0 (timer.cpp:54,136-141). The distinction matters
+ * for exact multiples of BT_DT. A tick count is exact in float32. */
 BT_HD static float bt_iframe_frames(float wait_time) {
     double t = (double)wait_time;
     const double d = (double)BT_DT;
     int n = 0;
-    while (t >= 0.0 && n < 4096) { t -= d; n++; }
+    while (t > 0.0 && n < 4096) { t -= d; n++; }
     return (float)(n > 1 ? n - 1 : n);
 }
 
@@ -534,6 +530,9 @@ BT_HD static float bt_enemy_final_speed(BT_DEVICE BtState* s, float from_value, 
 /* entity_spawner.gd:150-165 per-group-event perf cull (defined with the enemy
  * death machinery far below). */
 BT_HD static void bt_mark_enemy_dead(BT_DEVICE BtState* s, int j, int allow_loot);
+/* brotato_enemy_motion.h is included after this point; the live enemy pass and
+ * the kill path both need the movement target. */
+BT_HD static int bt_enemy_force_target(BT_DEVICE BtState* s, int slot, BT_THREAD BtVec2* target);
 /* brotato_enemy_curse.h (DLC cursed enemies); included after that header, but
  * bt_spawn_kind_at / bt_mark_enemy_dead / bt_enter_wave are defined above it.
  * bt_enemy_cursed is the published accessor the weapon kill hooks use. */
@@ -789,12 +788,35 @@ BT_HD static int bt_cap_key_to_stat(unsigned short k) {
 }
 
 /* --- physics world setup --- */
+/* MyTileMapLimits (global/my_tile_map_limits.gd) is ONE StaticBody2D placed at
+ * (-64, -64) in main.tscn whose four CollisionShape2D children are positioned
+ * with `global_position = center`.  The shape centre therefore lives in the
+ * CHILD's transform, not the body's, and BodyPair2DSW::setup forms the contact
+ * frame from `A.origin` plus the shape transform (`xform_Au * shape_transform`).
+ * Storing the centre in `pos` with a zero `offset` is the same geometry but a
+ * different decomposition, and it rounds differently in the A-local frame: the
+ * engine converges a wall contact to x=2023.14880371 where the pos-only form
+ * gives 2023.14892578 (measured, 8 frames from the identical starting state,
+ * tests/test_brotato_physics_wall.cpp).  Keep the retail decomposition. */
 BT_HD static void bt_phys_walls(BT_DEVICE BtState* s) {
     float W = BT_ARENA_W, H = BT_ARENA_H, D = 4.0f * BT_TILE;
-    s->phys.bodies[BT_MAX + 0] = bt_phys_body_rect(bt_v2(-D * 0.5f, H * 0.5f), D * 0.5f, H * 0.5f + D, BT_LAYER_WALL, BT_MASK_WALL);
-    s->phys.bodies[BT_MAX + 1] = bt_phys_body_rect(bt_v2(W + D * 0.5f, H * 0.5f), D * 0.5f, H * 0.5f + D, BT_LAYER_WALL, BT_MASK_WALL);
-    s->phys.bodies[BT_MAX + 2] = bt_phys_body_rect(bt_v2(W * 0.5f, -D * 0.5f), W * 0.5f + D, D * 0.5f, BT_LAYER_WALL, BT_MASK_WALL);
-    s->phys.bodies[BT_MAX + 3] = bt_phys_body_rect(bt_v2(W * 0.5f, H + D * 0.5f), W * 0.5f + D, D * 0.5f, BT_LAYER_WALL, BT_MASK_WALL);
+    BtVec2 origin = bt_v2zero();
+    BtVec2 centers[4];
+    float hx[4], hy[4];
+    int i;
+    centers[0] = bt_v2(-D * 0.5f, H * 0.5f);
+    centers[1] = bt_v2(W + D * 0.5f, H * 0.5f);
+    centers[2] = bt_v2(W * 0.5f, -D * 0.5f);
+    centers[3] = bt_v2(W * 0.5f, H + D * 0.5f);
+    hx[0] = hx[1] = D * 0.5f;
+    hy[0] = hy[1] = H * 0.5f + D;
+    hx[2] = hx[3] = W * 0.5f + D;
+    hy[2] = hy[3] = D * 0.5f;
+    for (i = 0; i < 4; ++i) {
+        s->phys.bodies[BT_MAX + i] = bt_phys_body_rect(centers[i], hx[i], hy[i], BT_LAYER_WALL, BT_MASK_WALL);
+        s->phys.bodies[BT_MAX + i].pos = origin;
+        s->phys.bodies[BT_MAX + i].offset = bt_v2sub(centers[i], origin);
+    }
     s->phys.body_count = BT_MAX + 4;
 }
 
@@ -834,11 +856,13 @@ BT_HD static void bt_spawn_kind_at(BT_DEVICE BtState* s, int slot, int kind, flo
     s->emax[slot] = hp; s->ehp[slot] = hp;
     s->edmg[slot] = dmg;
     s->ex[slot] = x; s->ey[slot] = y;
+    s->ehx[slot] = x; s->ehy[slot] = y; /* newly placed Node/Area2D transform */
     int fresh = 0;
     unsigned short instance = neutral ? (unsigned short)BT_POOL_NO_INST :
         bt_enemy_pool_acquire(s, kind, &fresh);
     if (!neutral && instance == BT_POOL_NO_INST) return;
     s->e_instance[slot] = instance;
+    s->e_dead_inst[slot] = (unsigned short)BT_POOL_NO_INST;
     /* Stable source-node identity (weapon_projectiles.h bt_wproj_eid): mint ONLY
      * when the scene instantiates a NEW node.  An ordinary pooled respawn keeps
      * the descriptor's uid, a fresh boss/elite descriptor mints a new one even
@@ -873,6 +897,23 @@ BT_HD static void bt_spawn_kind_at(BT_DEVICE BtState* s, int slot, int kind, flo
     s->edvx[slot] = 0.0f; s->edvy[slot] = 0.0f;
     s->edkx[slot] = 0.0f; s->edky[slot] = 0.0f;
     s->edkbx[slot] = 0.0f; s->edkby[slot] = 0.0f;
+    /* ... except for the ONE command a reused node still carries: Unit's
+     * _integrate_forces_velocity member (unit.gd:149-155) survives the pooling,
+     * so this spawn's first physics step -- the frame after the appearance,
+     * where Physics2DServer's call_queries reads it back -- integrates
+     * pool_lastvx/vy, the velocity frozen when the previous life's node was
+     * parked.  The body itself is rebuilt at zero, so the appearance frame
+     * itself does not move the newborn.  A FRESH node has no such member: its
+     * new Body2DSW starts at zero velocity and its script member defaults to
+     * zero, so both stay zero. */
+    if (!fresh && instance != (unsigned short)BT_POOL_NO_INST) {
+        s->edvx[slot] = s->pool_lastvx[instance];
+        s->edvy[slot] = s->pool_lastvy[instance];
+        s->e_cmdvx[slot] = s->pool_lastvx[instance];
+        s->e_cmdvy[slot] = s->pool_lastvy[instance];
+    } else {
+        s->e_cmdvx[slot] = 0.0f; s->e_cmdvy[slot] = 0.0f;
+    }
     s->epend_die[slot] = 0;
     s->eelite[slot] = (unsigned char)(cls == 0 ? 0 : (cls == 1 ? 1 : 2));
     s->ekind[slot] = (unsigned char)kind;
@@ -935,7 +976,7 @@ BT_HD static void bt_spawn_kind_at(BT_DEVICE BtState* s, int slot, int kind, flo
     s->espd[slot] = bt_enemy_final_speed(s, (float)K->speed + s->espeed_rand[slot], 0.0f);
     bt_enemy_set_alive(s, slot, 1);
     s->e_act[slot] = s->e_act_next++;   /* entity_spawner.gd push_back order */
-    s->e_hold_tick[slot] = (unsigned short)s->ticks;
+    s->e_hold_tick[slot] = s->ticks;
     s->ecount++;
 
     s->eboost_n[slot] = 0;
@@ -1200,7 +1241,7 @@ BT_HD static int bt_pop_to_birth(BT_DEVICE BtState* s, BT_DEVICE BtPending* q, B
     s->births[bi].kind = e.kind; s->births[bi].row = e.row;
     s->births[bi].neutral = e.neutral; s->births[bi].is_boss = e.is_boss;
     s->births[bi].bclass = (unsigned char)bclass;
-    s->births[bi].active = 1;
+    s->births[bi].active = 3; /* absent from this walk's process-group snapshot */
     s->births[bi].src = e.src;
     s->births[bi].charmed_by = e.charmed_by;
     s->births[bi].x = e.x; s->births[bi].y = e.y;
@@ -1240,13 +1281,25 @@ BT_HD static void bt_spawn_poll(BT_DEVICE BtState* s) {
 /* entity_birth.gd:83-106: decrement every active birth by one frame; a finished
  * birth that still overlaps the player's body is relocated and restarted when it
  * is an ENEMY (`_colliding_with_player and type == EntityType.ENEMY`); every
- * other finished birth is only MARKED ready (active == 2). The source
- * `call_deferred("birth")`s the activation, so the real spawn_entity happens at
- * the deferred boundary (bt_birth_flush), which Godot flushes BETWEEN two
- * physics steps: bt_birth_flush therefore runs at the TOP of the following
- * frame, before bt_phys_step, so the newborn is integrated in that frame. */
+ * other finished birth is marked ready (active == 2). Newly attached births
+ * are absent from SceneTree's copied process group (scene_tree.cpp:1162-1167),
+ * so active == 3 skips their creation walk. The deferred birth callback runs
+ * after node callbacks and before the ensuing Physics2DServer::step. */
 BT_HD static void bt_birth_advance(BT_DEVICE BtState* s) {
     for (int i = 0; i < s->n_births; i++) {
+        if (s->births[i].active == 4) {
+            /* Deferred relocation (verified: the engine performs this draw one frame after it
+             * notices the player overlap).  Arming state 4 leaves `timer -= 1.0f`, the `> 0.0f`
+             * trigger and the `active = 2` advance untouched, so spawn timings do not move. */
+            float nx, ny;
+            bt_rand_pos(s, BT_EDGE_MAP_DIST, &nx, &ny);
+            s->draw_site[2] += 6u;
+            s->births[i].x = nx; s->births[i].y = ny;
+            s->births[i].timer = (float)BT_BIRTH_FRAMES;
+            s->births[i].active = 1;
+            continue;
+        }
+        if (s->births[i].active == 3) { s->births[i].active = 1; continue; }
         if (s->births[i].active != 1) continue;
         s->births[i].timer -= 1.0f;      /* _current_time_before_spawn -= 60 * delta */
         if (s->births[i].timer > 0.0f) continue;
@@ -1256,13 +1309,9 @@ BT_HD static void bt_birth_advance(BT_DEVICE BtState* s) {
         float rr = BT_BIRTH_RADIUS + BT_PLAYER_BODY_R;
         if (s->births[i].bclass == 0 && !s->births[i].neutral && !s->births[i].is_boss &&
             dx * dx + dy * dy < rr * rr) {
-            float nx, ny;
-            bt_rand_pos(s, BT_EDGE_MAP_DIST, &nx, &ny);   /* ZoneService.get_rand_pos() */
-            s->draw_site[2] += 6u;
-            s->births[i].x = nx; s->births[i].y = ny;
-            s->births[i].timer = (float)BT_BIRTH_FRAMES;  /* restart the countdown */
+            s->births[i].active = 4;   /* defer the get_rand_pos() relocation one frame */
         } else {
-            s->births[i].active = 2;   /* ready: activated at the next frame's boundary */
+            s->births[i].active = 2; /* ready for this walk's deferred boundary */
             bt_birth_audio_enqueue(s, 1);
         }
     }
@@ -1270,12 +1319,12 @@ BT_HD static void bt_birth_advance(BT_DEVICE BtState* s) {
 
 /* Deferred boundary: entity_spawner.on_entity_birth_timeout -> spawn_entity for
  * every ready birth.  The newborn is placed exactly at the birth position and
- * keeps a zero commanded velocity (no Unit update runs for it this frame, see
- * e_hold_tick), but it IS integrated by this frame's bt_phys_step -- Godot runs
- * Physics2DServer::step() before the frame's Node callbacks, so a wall overlap
- * is already solved on the newborn's first live snapshot (the recorded Bull
- * trace's fourth wave-1 enemy is born inside the right arena wall and reports
- * the depenetrated position on the tick it appears). */
+ * runs no Unit update this frame (see e_hold_tick), so the only command it
+ * carries into the NEXT step is whatever its node already had -- zero for a
+ * fresh node, the previous life's frozen leftover for a reused one
+ * (pool_lastvx/vy). The ensuing Physics2DServer::step integrates the newborn
+ * before the returned query-flush snapshot; a wall overlap is solved on its
+ * first live row. */
 BT_HD static void bt_birth_flush(BT_DEVICE BtState* s) {
     int w = 0;
     for (int i = 0; i < s->n_births; i++) {
@@ -1621,6 +1670,7 @@ BT_HD static void bt_build_live_groups(BT_DEVICE BtState* s) {
         }
     }
     /* per-group runtime bookkeeping (must precede the merge below) */
+    s->n_group_repeats = 0;
     for (int i = 0; i < BT_MAX_LIVE_GROUPS; i++) {
         s->group_fired[i] = 0;
         s->group_repeating[i] = 0;
@@ -1668,7 +1718,11 @@ BT_HD static void bt_build_live_groups(BT_DEVICE BtState* s) {
 
 /* wave manager _physics_process + add_group_to_repeat/emit_and_update_repeat_group */
 BT_HD static void bt_fire_groups(BT_DEVICE BtState* s, float elapsed) {
-    for (int g = 0; g < s->n_live_groups; g++) {
+    /* wave_manager.gd:175-190: exhaust first-time groups before the separate
+     * repeat list, whose order is activation order rather than table order. */
+    for (int pass = 0; pass < 2; ++pass)
+    for (int at = 0; at < (pass == 0 ? s->n_live_groups : s->n_group_repeats); ++at) {
+        int g = pass == 0 ? at : (int)s->group_repeat_order[at];
         int dyn = (int)s->lg_dynamic[g];
         /* dyn 1 = a generated endless group (template + lg_* fields); dyn 2 = a
          * table row with only its spawn_timing overridden (a Lure loot-alien
@@ -1685,7 +1739,8 @@ BT_HD static void bt_fire_groups(BT_DEVICE BtState* s, float elapsed) {
         }
         int fire = 0, first = 0;
         /* trees_start_wave is Explorer-only; Bull uses the group's own timing. */
-        if (!s->group_fired[g]) {
+        if (pass == 0) {
+            if (s->group_fired[g]) continue;
             if (timing <= elapsed || grp->is_boss) {
                 s->group_fired[g] = 1;
                 fire = 1;
@@ -1694,6 +1749,7 @@ BT_HD static void bt_fire_groups(BT_DEVICE BtState* s, float elapsed) {
                     s->group_repeating[g] = (unsigned char)(grp->repeat > 255 ? 255 : grp->repeat);
                     s->group_interval[g] = interval;
                     s->group_next_elapsed[g] = timing + interval;
+                    s->group_repeat_order[s->n_group_repeats++] = (unsigned short)g;
                 }
             }
         } else if (s->group_repeating[g] > 0) {
@@ -2040,20 +2096,20 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
      * here and in the denominator. */
     o[b++] = (s->phase == 1 ? s->max_hp : s->hp) / s->max_hp;
     o[b++] = s->max_hp * 0.015625f;     /* /64 */
-    o[b++] = s->regen * 0.0333333f;     /* /30 */
+    o[b++] = s->regen / 30.0f;     /* /30 */
     /* armor / 20 with the ARMOR STAT (Utils.get_stat(stat_armor_hash, 0)), the
      * value the bridge mod reads at rl_obs.gd:974 - NOT the player's truncated
      * max_stats.armor (player.gd:353) the damage path uses.  These differ only
      * when the gained armor stat is fractional (a stat_gain modifier); the
      * damage path keeps using the truncated deferred p_armor (player.gd:353
      * max_stats.armor copied into current_stats.armor). */
-    o[b++] = bt_core_stat_read(s, 2) * 0.05f;   /* /20 */
+    o[b++] = bt_core_stat_read(s, 2) / 20.0f;   /* /20 */
     o[b++] = s->px / BT_ARENA_W;
     o[b++] = s->py / BT_ARENA_H;
     o[b++] = s->iframe > 0.0f ? 1.0f : 0.0f;
     o[b++] = (float)s->phase;
-    o[b++] = s->materials * 0.01f;
-    o[b++] = (float)s->level * 0.05f;
+    o[b++] = s->materials / 100.0f;
+    o[b++] = (float)s->level / 20.0f;
     o[b++] = s->xp / (s->xp_need > 0.0f ? s->xp_need : 1.0f);
     for (int i = 0; i < 4; i++) {
         unsigned short index = s->shop_kind[i] == BT_SHOP_ITEM &&
@@ -2068,7 +2124,7 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
             if (bt_fabsf(ef->value) > bt_fabsf(mag)) { mag = ef->value; dom = ef->stat; }
         }
         o[b++] = (float)dom / 10.0f;
-        o[b++] = bt_clampf(mag * 0.1f, -1.0f, 1.0f);
+        o[b++] = bt_clampf(mag / 10.0f, -1.0f, 1.0f);
     }
     for (int i = 0; i < 4; i++) {
         unsigned short off = s->lvl_offers[i];
@@ -2090,7 +2146,7 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
          * empty-slot encoding (combat/shop) is the raw row. */
         float v = (s->phase == 2 && real_offer) ? bt_upgrade_offer_value(s, raw) : raw;
         o[b++] = (float)st / 12.0f;
-        o[b++] = bt_clampf(v * 0.1f, -1.0f, 1.0f);
+        o[b++] = bt_clampf(v / 10.0f, -1.0f, 1.0f);
     }
 
     float cd[BT_MAX];
@@ -2102,6 +2158,7 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
          * reported exactly like a live one: its ratio reads 0 and the enemy
          * count feature below counts it too (the trace's `enemy_nodes`). */
         if (!s->ealive[i] && s->edying[i] == 0) continue;
+        if (s->eneutral[i]) continue; /* Neutral trees are not Enemy nodes. */
         float dx = s->ex[i] - s->px, dy = s->ey[i] - s->py;
         cd[n] = dx * dx + dy * dy; ci[n] = i; n++;
     }
@@ -2117,7 +2174,7 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
         o[b++] = (s->ex[e] - s->px) / BT_ARENA_W;
         o[b++] = (s->ey[e] - s->py) / BT_ARENA_H;
         o[b++] = s->ehp[e] / s->emax[e];
-        o[b++] = s->edmg[e] * 0.1f;
+        o[b++] = s->edmg[e] / 10.0f;
         /* obs[39+5k] is the SOURCE's `enemy.is_elite` boolean
          * (rl_obs.gd:488-491 reads Enemy.is_elite; ItemEnemy.gd:5 declares it,
          * boss.gd:4 defaults it true), NOT the core's 3-valued kind class in
@@ -2137,12 +2194,22 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
      * advanced for the upcoming step; paused level-up timers have not. */
     /* No -BT_DT: the clock tracks the game's timer frame for frame (the run
      * prologue and every wave restart consume their first frame). */
-    float observed_time = s->time_left;
-    if (observed_time < 0.0f) observed_time = 0.0f;
-    o[b++] = s->wave_duration > 0.0f ? observed_time / s->wave_duration : 0.0f;
+    bt_clock_t observed_time = s->time_left;
+    if (observed_time < (bt_clock_t)0.0f) observed_time = (bt_clock_t)0.0f;
+    /* rl_obs.gd:1193-1200 divides two GDScript floats (binary64) and narrows once into the
+     * PoolRealArray, so the quotient must be built in binary64. */
+    /* The bridge narrows BOTH operands to the PoolRealArray's float32 before
+     * dividing (identified from the raw float32 dump: a float32 division matches
+     * the engine 100/100 ticks while the double division then narrowed matches
+     * only 61/100), so the quotient must be built in float32. */
+    o[b++] = s->wave_duration > 0.0f
+           ? ((float)observed_time / (float)s->wave_duration) : 0.0f;
     /* The live-enemy count feature keeps its historical 1/100 scale (the
      * authored cap), NOT 1/BT_MAX, which is now the endless pool bound. */
-    o[b++] = (float)n * BT_ENEMY_COUNT_SCALE;
+    /* Divide by the exact divisor: the bridge narrows a GDScript double division
+     * and a float32 multiply by the 1/100 reciprocal differs by one ULP on ~2% of
+     * counts (first seen at tick 135, enemy count 5). */
+    o[b++] = (float)n / 100.0f;
 
     for (int slot = 0; slot < 3; slot++) {
         int best = -1; float bd = 1e18f;
@@ -2168,7 +2235,7 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
         if (best >= 0 && bd < BT_OBS_PROJ_MAX_D2) {
             o[b++] = (s->prx[best] - s->px) / BT_ARENA_W;
             o[b++] = (s->pry[best] - s->py) / BT_ARENA_H;
-            o[b++] = s->prdmg[best] * 0.1f;
+            o[b++] = s->prdmg[best] / 10.0f;
             s->pralive[best] = 2;
         } else { o[b++] = 0; o[b++] = 0; o[b++] = 0; }
     }
@@ -2193,8 +2260,8 @@ BT_HD void bt_core_observe(BT_DEVICE BtState* s, BT_DEVICE float* o) {
      * offer), 173 level-up reroll price, 174..197 curated guide-item owned
      * counts, 198 the ban token budget and 199..202 the four level-up offer
      * presence flags (v5). */
-    o[tb++] = s->harvest * 0.01f;             /* harvesting / 100 */
-    o[tb++] = s->luck * 0.01f;                /* luck / 100 */
+    o[tb++] = s->harvest / 100.0f;             /* harvesting / 100 */
+    o[tb++] = s->luck / 100.0f;                /* luck / 100 */
     {
         /* RunData.get_endless_factor(): 0 through wave 20, then the endless
          * scaling; squashed to [0,1) so the value stays bounded in endless. */
@@ -2241,9 +2308,22 @@ BT_HD void bt_action_mask(BT_DEVICE BtState* s, BT_DEVICE unsigned char* mask);
 BT_HD void bt_core_reset(BT_DEVICE BtState* s);
 
 /* Configure a fresh run; profile and selected starting weapon persist on reset. */
-BT_HD void bt_core_init(BT_DEVICE BtState* s, bt_u64 seed, int zone, int shop_steps,
+/* audio_rng is explicit so this header compiles as C (the emscripten/web build
+ * compiles the environment translation unit as C, where default arguments do not
+ * exist).  C++ callers that historically omitted it keep the old 6-arg form via
+ * the inline wrapper below; C callers use bt_core_init_rng(..., 1u). */
+BT_HD void bt_core_init_rng(BT_DEVICE BtState* s, bt_u64 seed, int zone, int shop_steps,
         unsigned short character, unsigned short starting_weapon,
-        unsigned char audio_rng = 1) {
+        unsigned char audio_rng);
+#if defined(__cplusplus)
+BT_HD void bt_core_init(BT_DEVICE BtState* s, bt_u64 seed, int zone, int shop_steps,
+        unsigned short character, unsigned short starting_weapon) {
+    bt_core_init_rng(s, seed, zone, shop_steps, character, starting_weapon, (unsigned char)1);
+}
+#endif
+BT_HD void bt_core_init_rng(BT_DEVICE BtState* s, bt_u64 seed, int zone, int shop_steps,
+        unsigned short character, unsigned short starting_weapon,
+        unsigned char audio_rng) {
     /* Init accepts uninitialized storage; subsequent resets only clear slots
      * that have actually been allocated. */
     s->e_used = BT_MAX;
@@ -2345,6 +2425,7 @@ BT_HD static void bt_enter_wave(BT_DEVICE BtState* s, int w) {
     if (s->wave_duration <= 0.0f) s->wave_duration = 90.0f;
     s->time_left = s->wave_duration;
     s->tick_in_wave = 0;
+    s->group_last_second = -1;
     /* A fresh arena scene builds a fresh WaveTimer/TickTimer pair; the clock
      * starts it on its first sub-6 s frame (see bt_wave_tick_sound). */
     s->tick_sound_left = 0;
@@ -2452,9 +2533,12 @@ BT_HD static void bt_enter_wave(BT_DEVICE BtState* s, int w) {
     bt_zero_u8(s->ehit, s->e_used);
     bt_zero_u8(s->ecurse, s->e_used);
     s->epend = -1;                     /* no deferred contact survives a reset */
+    bt_zero_u8(s->e_contact, s->e_used); /* nor a reported-contact set */
+    bt_zero_u8(s->wrng_pend, BT_SLOTS);  /* nor a decided-but-unfired shot */
+    s->mhit_n = 0;                       /* nor a detected-but-undelivered hit */
     for (int i = 0; i < (int)s->e_used; i++) {
         s->phys.bodies[i].active = 0;
-        s->e_hold_tick[i] = 0xFFFFu;   /* no newborn hold (see e_hold_tick) */
+        s->e_hold_tick[i] = -1;   /* no newborn hold (see e_hold_tick) */
         /* the old arena's enemies are freed with their `_burning` state, so no
          * burn may leak into a reused slot (unit.gd:618-646) */
         s->eburn[i] = 0.0f;
@@ -2530,6 +2614,7 @@ BT_HD void bt_core_reset(BT_DEVICE BtState* s) {
     s->done = 0; s->won = 0; s->cleared_game = 0;
     s->episode_return = 0.0f; s->dmg_taken = 0.0f;
     s->iframe = 0.0f; s->phase = 0; s->dmg_stat = 0.0f;
+    s->p_hurtbox_frames = 0.0f;
     s->speed_bonus = 1.0f;
     s->regen_timer = bt_regen_period(s->regen);
     bt_zero_u8(s->pralive, s->pr_used);
@@ -2763,8 +2848,8 @@ BT_HD void bt_core_reset(BT_DEVICE BtState* s) {
      * 1 the first decrement); the first bt_core_step is the wave's first arena
      * frame.  This is the same one-frame split every later wave gets from its GO
      * transition (bt_core_step's shop_go_pending exit). */
-    s->time_left -= BT_DT;
-    if (s->time_left < 0.0f) s->time_left = 0.0f;
+    s->time_left -= (bt_clock_t)BT_DT;
+    if (s->time_left < (bt_clock_t)0.0f) s->time_left = (bt_clock_t)0.0f;
     /* The fresh Main scene's player runs update_player_stats(true): the wave's
      * first LiveStats snapshot equals the stat layer (after every wave-entry
      * stat add above) at full health. */
@@ -2810,6 +2895,12 @@ BT_HD static void bt_spawn_material(BT_DEVICE BtState* s, float x, float y, int 
         value = orig + add;
     }
     s->matx[slot] = x; s->maty[slot] = y;
+    /* item.gd:26-45: a pooled/fresh Item is reset() before drop(), and only
+     * drop() sets `rotation`; bt_loot_spawn_gold writes the drawn drop angle
+     * into mat_rot AFTER this call, so a caller that creates a slot without the
+     * drop draws (a fixture, or a future non-gold material) gets the defined
+     * unrotated box instead of a stale angle. */
+    s->mat_rot[slot] = 0.0f;
     s->matval[slot] = (unsigned short)(value > 65535 ? 65535 : value);
     s->matspd[slot] = BT_ATTRACT_SPEED;
     s->mat_by[slot] = 0;                 /* item.gd: attracted_by = null */
@@ -2823,7 +2914,7 @@ BT_HD static void bt_spawn_material(BT_DEVICE BtState* s, float x, float y, int 
          * owns `stat_has_lootworm` AND a Lootworm node exists, hands the gold to
          * the LOOTWORM (attracted_by = lootworms[player_index]), not the player.
          * The gold is then pet-owned exactly like a claimed one: mat_by holds
-         * slot+1 and mat_attr must be 2 so bt_pet_gold steps/picks it and the
+         * slot+1 and mat_attr must be 2 so bt_pet_gold_step/bt_pet_gold_query step and pick it and the
          * player's own magnet pass keeps skipping it (mat_by != 0). */
         for (int p = s->pet_n - 1; p >= 0; p--) {
             if (!s->pet_alive[p] || s->pet_opcode[p] != BT_ITEMEFF_LOOTWORM) continue;
@@ -2930,7 +3021,7 @@ BT_HD static void bt_last_wave_boss_transition(BT_DEVICE BtState* s) {
     if (alive > 1) return;                 /* get_nb_bosses_and_elites_alive() <= 1 */
     if (s->endless) {
         int nb = (int)(((float)s->wave / 10.0f) * 3.0f);   /* 6 at wave 20 */
-        float elapsed = s->wave_duration - s->time_left;
+        bt_clock_t elapsed = (bt_clock_t)s->wave_duration - s->time_left;
         int before = s->n_live_groups;
         int n = before;
         bt_build_endless_groups(s, nb, 90, 0, 1.0f, &n);
@@ -2957,7 +3048,10 @@ BT_HD static void bt_mark_enemy_dead(BT_DEVICE BtState* s, int j, int allow_loot
     if (!s->ealive[j]) return;
     int kind = s->ekind[j];
     BT_CONST_PTR(BtUnitKind) K = bt_kunit(s, j);
-    float x = s->ex[j], y = s->ey[j];
+    /* main.gd's died handlers read enemy.global_position before the body step
+     * is synchronized back to its Node. Keep the corpse's integrated ex/ey,
+     * but originate loot, death explosions and children at that Node pose. */
+    float x = s->ehx[j], y = s->ehy[j];
     /* enemy.gd:25 `_idle_playback_speed = rand_range(1, 3)` is drawn ONCE per
      * NODE (the member initializer), so it lives in the slot's pool ledger row,
      * not in a per-life field.  Sample it here -- the only consumer is the
@@ -2976,10 +3070,38 @@ BT_HD static void bt_mark_enemy_dead(BT_DEVICE BtState* s, int j, int allow_loot
      * Runs BEFORE the pool release so the dying unit's instance is resolvable. */
     bt_enemy_lifecycle_on_death(s, j);
     if (!s->eneutral[j]) {
+        /* The engine delivers a hit kill in the idle pass AFTER that frame's
+         * physics step, so the node still took that step as a LIVE body -- and
+         * the arrival snap (unit.gd:_integrate_forces; for a follow-target enemy
+         * the movement behavior's target IS the player's global_position) is part
+         * of that step and REPLACES its displacement.  This tick registers the
+         * kill before the enemy pass, so the enemy never takes that step here:
+         * reproduce it now, applying only the snap's teleport.  Must run before
+         * the pool release below, because bt_enemy_force_target refuses a
+         * released instance (measured: inserting it after the release is inert).
+         * Engine evidence (retail_order/s1 tick 629): the killed enemy 27519 is
+         * reported at the player's exact position (2023.924194, 1471.782715),
+         * and the next row at that position minus the cached-command
+         * displacement (2020.505615 = 2023.924194 - 205.65/60).  With this step
+         * reproduced, that capture's first divergence moves from 629 to 872. */
+        if (s->ealive[j] && s->edying[j] == 0) {
+            BtVec2 sn_tg = bt_v2zero();
+            int sn_ht = bt_enemy_force_target(s, j, &sn_tg);
+            if (sn_ht) {
+                BtIntegrateResult sn = bt_integrate_forces(
+                    bt_v2(s->ex[j], s->ey[j]), bt_v2(s->e_cmdvx[j], s->e_cmdvy[j]), BT_DT,
+                    0.0f, 0.0f, BT_ARENA_W, BT_ARENA_H, sn_ht, sn_tg, 1, 0);
+                if (sn.snapped) { s->ex[j] = sn.origin.x; s->ey[j] = sn.origin.y; }
+            }
+        }
         unsigned short instance = s->e_instance[j];
         if (instance != BT_POOL_NO_INST) s->pool_shots[instance] = s->eshots[j];
         bt_enemy_pool_release(s, instance);
         s->e_instance[j] = (unsigned short)BT_POOL_NO_INST;
+        /* the node keeps this identity while its death clip runs: the frozen
+         * Unit._integrate_forces_velocity is written back to the instance
+         * (pool_lastvx/vy) when free_entity() parks it, 60 frames from here. */
+        s->e_dead_inst[j] = instance;
     }
     bt_enemy_set_alive(s, j, 0);
     s->phys.bodies[j].active = 0;
@@ -3005,8 +3127,11 @@ BT_HD static void bt_mark_enemy_dead(BT_DEVICE BtState* s, int j, int allow_loot
         s->edspd[j] = 1.0f;
         s->edkx[j] = s->edkbx[j];
         s->edky[j] = s->edkby[j];
-        s->edvx[j] = s->phys.bodies[j].vel.x;
-        s->edvy[j] = s->phys.bodies[j].vel.y;
+        /* the corpse's first step: the command the node still carried
+         * (Unit._integrate_forces_velocity), NOT the body's current velocity
+         * (see e_cmdvx/e_cmdvy). */
+        s->edvx[j] = s->e_cmdvx[j];
+        s->edvy[j] = s->e_cmdvy[j];
     }
     s->epend_die[j] = 0;
     s->ecount--;
@@ -3380,10 +3505,8 @@ BT_HD static void bt_player_stats_reset(BT_DEVICE BtState* s) {
  * runs it, across two frame boundaries:
  *   1. run_data.gd:221-222 RunData._physics_process queues
  *      call_deferred("_emit_stats_updated") every physics frame; the deferred
- *      queue flushes at the END of the frame (main.cpp flushes the MessageQueue
- *      after the physics step), so the dirty flag any frame's change set before
- *      that flush is drained here, at the next frame boundary (this core's
- *      "top of frame", see bt_birth_flush).
+ *      queue flushes after node callbacks and before the physics step. A dirty
+ *      flag set before that flush is drained at the next frame boundary.
  *   2. run_data.gd:1418-1427 _emit_stats_updated emits "stats_updated" for every
  *      dirty player and clears the flag; main.gd:339 on_stats_updated ->
  *      stats_manager.gd:105-126 reload_stats enqueues the player.
@@ -3763,8 +3886,15 @@ BT_HD static int bt_spawn_summon_row(BT_DEVICE BtState* s, unsigned short row, f
         s->pet_sap[p] = E->spawn_around_player;
         s->pet_sic[p] = E->spawn_in_center;
         s->pet_x[p] = x; s->pet_y[p] = y;
-        s->pet_body_r[p] = (BT_ITEMS[E->item].scene_geom < BT_NITEM_SCENES) ?
-                           BT_ITEM_SCENES[BT_ITEMS[E->item].scene_geom].body_radius : 0.0f;
+        s->pet_hx[p] = x; s->pet_hy[p] = y;
+        /* Body geometry from the owning ITEM's scene (BT_ITEM_SCENES), or the
+         * row's own scene for a WEAPON-granted row (`BtItemEff.item ==
+         * BT_ITEM_NONE`, e.g. the Pruner's garden TurretEffect): indexing
+         * BT_ITEMS with the none sentinel read OOB and crashed the first time a
+         * weapon-granted structure was spawned (v5 s1 tick 1974). */
+        unsigned short geom = (E->item < BT_NITEMS) ? (unsigned short)BT_ITEMS[E->item].scene_geom
+                                                    : (unsigned short)E->scene;
+        s->pet_body_r[p] = (geom < BT_NITEM_SCENES) ? BT_ITEM_SCENES[geom].body_radius : 0.0f;
         s->pet_proj_r[p] = BT_PROJ_R_DEFAULT;
         s->pet_double[p] = double_chance;
         s->pet_lm_cd[p] = lm_cd;
@@ -3867,16 +3997,25 @@ BT_HD static int bt_spawn_summon_row(BT_DEVICE BtState* s, unsigned short row, f
      * bot_o_mine.gd:37, catling_gun.gd:42-43, ratzilla.gd:23) on BOTH branches. */
     if (fresh || (op != BT_ITEMEFF_TURRET && op != BT_ITEMEFF_BUILDER_TURRET))
         s->pet_timer[p] = (op == BT_ITEMEFF_TURRET || op == BT_ITEMEFF_BUILDER_TURRET)
-                          ? 0.0f : s->pet_cd[p];
+                          ? (E->is_spawning ? BT_GARDEN_SHOOT_DELAY : 0.0f) : s->pet_cd[p];
+    /* An is_spawning turret's fruit/cooldown phase mark (brotato_structures.h);
+     * 0 = the shot is pending.  A garden's row carries no landmine stats, so this
+     * is its spawn value anyway -- set explicitly so the phase never depends on an
+     * unrelated row field. */
+    if (op == BT_ITEMEFF_TURRET && E->is_spawning) s->pet_lm_timer[p] = 0.0f;
     /* entity_spawner.gd:546-549: structures/pets are spawned at a random point
      * around the player (spawn_around_player) or the map centre (spawn_in_center),
      * else a random edge point; the position was resolved by the caller. */
     s->pet_sap[p] = E->spawn_around_player;
     s->pet_sic[p] = E->spawn_in_center;
     s->pet_x[p] = x; s->pet_y[p] = y;
+    s->pet_hx[p] = x; s->pet_hy[p] = y;
     /* geometry from BT_ITEM_SCENES (body) + the wstats projectile scene */
-    s->pet_body_r[p] = (BT_ITEMS[E->item].scene_geom < BT_NITEM_SCENES) ?
-                       BT_ITEM_SCENES[BT_ITEMS[E->item].scene_geom].body_radius : 0.0f;
+    {
+        unsigned short geom = (E->item < BT_NITEMS) ? (unsigned short)BT_ITEMS[E->item].scene_geom
+                                                    : (unsigned short)E->scene;
+        s->pet_body_r[p] = (geom < BT_NITEM_SCENES) ? BT_ITEM_SCENES[geom].body_radius : 0.0f;
+    }
     s->pet_proj_r[p] = BT_PROJ_R_DEFAULT;
     for (int q = 0; q < BT_NITEM_SCENES; q++)
         if (BT_ITEM_SCENES[q].scene == W->projectile_scene && BT_ITEM_SCENES[q].hit_radius > 0.0f) {
@@ -4013,7 +4152,19 @@ BT_HD static void bt_summon_pos(BT_DEVICE BtState* s, int fi, int is_pet,
  * a positive spawn_cooldown again whenever cur_time % spawn_cooldown == 0, and
  * every owned pet exactly once on the first tick. */
 BT_HD static void bt_structure_timer(BT_DEVICE BtState* s) {
-    int cur_time = s->tick_in_wave / 60;
+    /* IDLE-phase Timer phase.  main.tscn's StructureTimer is an autostart Timer
+     * with wait_time 1.0 whose internal process runs in the IDLE phase, so its
+     * first timeout lands EARLIER than a physics-phase count of tick_in_wave.
+     * With the scene created during the GO frame (tick_in_wave == 0 there) the
+     * faithful second boundary is, on the sim's step index, two frames before
+     * the plain `tick_in_wave % 60 == 0` gate: measured on v5_demon_s1's
+     * per-frame RNG counters, the +2 phase moves the garden's StructureTimer
+     * spawn draws from core rows 1915 (game: 1913) onto the game's row and takes
+     * the whole 1990-row counter diff from 8 mismatching rows to 2 (the two
+     * leftovers are the garden's FRUIT spawns, still unmodelled).  The same +2
+     * applies to cur_time, which indexes the structure's own spawn_cooldown. */
+
+    int cur_time = (s->tick_in_wave + 2) / 60;
     int n_struct = 0;
     for (int i = 0; i < s->n_summon_fx; i++) if (!s->summon_fx[i].is_pet) n_struct++;
     float radius = 400.0f + (float)n_struct * 10.0f;
@@ -4074,6 +4225,7 @@ BT_HD static void bt_pet_compact(BT_DEVICE BtState* s) {
         if (w != i) {
             s->pet_alive[w] = 1;
             s->pet_x[w] = s->pet_x[i]; s->pet_y[w] = s->pet_y[i];
+            s->pet_hx[w] = s->pet_hx[i]; s->pet_hy[w] = s->pet_hy[i];
             s->pet_dmg[w] = s->pet_dmg[i]; s->pet_range[w] = s->pet_range[i];
             s->pet_cd[w] = s->pet_cd[i]; s->pet_timer[w] = s->pet_timer[i];
             s->pet_pspeed[w] = s->pet_pspeed[i]; s->pet_spread[w] = s->pet_spread[i];
@@ -5147,6 +5299,7 @@ BT_HD static int bt_proj_hits_player(BT_DEVICE BtState* s, int p) {
      * shot neither queues a hit nor stops (EnemyProjectile._on_Hitbox_hit_something
      * -> stop() runs only from the reported pair).  No draw, no damage. */
     if (s->invulnerable) return 0;
+    if (s->p_hurtbox_frames > 0.0f) return 0;
     float px = s->px, py = s->py + BT_PLAYER_HURT_Y;
     float cx = s->prx[p], cy = s->pry[p];
     int sh = s->prshape[p];
@@ -5581,6 +5734,7 @@ BT_HD static float bt_player_damage(BT_DEVICE BtState* s, float raw_dmg, int dod
          * get_iframes(dmg_taken), and a dodge makes dmg_taken == 0 -- so the
          * LOWER clamp bound (0.2 / endless factor), not a flat 0.2. */
         if (dodgeable) s->iframe = bt_iframe_frames(bt_iframes(s, 0.0f, s->p_max_hp));
+        if (dodgeable) s->p_hurtbox_frames = bt_timer_frames(bt_iframes(s, 0.0f, s->p_max_hp));
         bt_combat_audio_player_hurt(s, 1);
         bt_scalar_on_dodge(s, attacker_slot);
         (void)bt_temporal_on_dodge(s);
@@ -5594,6 +5748,7 @@ BT_HD static float bt_player_damage(BT_DEVICE BtState* s, float raw_dmg, int dod
     if (s->hit_prot > 0) {
         s->hit_prot--;
         if (dodgeable) s->iframe = bt_iframe_frames(bt_iframes(s, 0.0f, s->p_max_hp));
+        if (dodgeable) s->p_hurtbox_frames = bt_timer_frames(bt_iframes(s, 0.0f, s->p_max_hp));
         bt_combat_audio_player_hurt(s, 0);
         return 0.0f;
     }
@@ -5640,6 +5795,7 @@ BT_HD static float bt_player_damage(BT_DEVICE BtState* s, float raw_dmg, int dod
     if (taken > 0.0f) (void)bt_temporal_on_hit(s);
     s->dmg_taken += taken;
     if (dodgeable) s->iframe = bt_iframe_frames(bt_iframes(s, taken, s->p_max_hp));
+    if (dodgeable) s->p_hurtbox_frames = bt_timer_frames(bt_iframes(s, taken, s->p_max_hp));
     return taken;
 }
 
@@ -6029,17 +6185,26 @@ BT_HD static void bt_player_hitq_apply(BT_DEVICE BtState* s, BT_THREAD float* r)
 }
 
 BT_HD static void bt_player_contact_apply(BT_DEVICE BtState* s, BT_THREAD float* r) {
-    if (s->epend < 0) return;
     int i = (int)s->epend;
     s->epend = -1;
-    if (s->ealive[i]) {
+    if (i >= 0 && i < BT_MAX && s->ealive[i]) {
         float taken = bt_player_damage(s, s->edmg[i], 1, i, r);
-        if (taken > 0.0f) {
-            *r += R_DMG * taken;
-            /* enemy.gd:321-322 _on_hit_something: decaying slow on contact */
-            float dec = bt_maxf(BT_ENEMY_HIT_DECAY_MIN, s->espd[i] * BT_ENEMY_HIT_DECAY_PCT);
-            s->edecay[i] = bt_add_decaying_speed((int)(-dec), s->espd[i], s->edecay[i]);
-        }
+        if (taken > 0.0f) *r += R_DMG * taken;
+    }
+    /* The enemy-side aftermath runs for EVERY pair the flush reported, not only
+     * the slot that dealt damage.  Retail's handler is deferred per reported
+     * pair (unit.gd:610-611) and the damage guard sits INSIDE it
+     * (player.gd:425/535), so an enemy whose hit was turned away by the
+     * invincibility timer still reaches `hitbox.hit_something` (unit.gd:608).
+     * The decaying slow (enemy.gd:321-322) and the pursuer reset
+     * (pursuer.gd:94-99) are therefore not conditional on `taken > 0`. */
+    for (int j = bt_enemy_next(s, 0, 1); j < (int)s->e_used; j = bt_enemy_next(s, j + 1, 1)) {
+        if (!s->e_contact[j]) continue;
+        s->e_contact[j] = 0;
+        if (!s->ealive[j]) continue;
+        /* enemy.gd:321-322 _on_hit_something: decaying slow on contact */
+        float dec = bt_maxf(BT_ENEMY_HIT_DECAY_MIN, s->espd[j] * BT_ENEMY_HIT_DECAY_PCT);
+        s->edecay[j] = bt_add_decaying_speed((int)(-dec), s->espd[j], s->edecay[j]);
         /* pursuer.gd:94-99 _on_hit_something: the base handler above (Enemy's
          * decaying slow) then, when the scene sets
          * reset_nb_times_boosted_on_hit, nb_times_boosted = 0 and
@@ -6047,10 +6212,10 @@ BT_HD static void bt_player_contact_apply(BT_DEVICE BtState* s, BT_THREAD float*
          * campaign pursuer sets the flag true; dlc_1 viperfish sets it false).
          * The hitbox signal fires on the hurt handler's completion, so this runs
          * whether or not the damage was dodged/absorbed (unit.gd:612). */
-        BT_CONST_PTR(BtSelfBoost) SB = &BT_KIND_SELFBOOST[s->ekind[i]];
+        BT_CONST_PTR(BtSelfBoost) SB = &BT_KIND_SELFBOOST[s->ekind[j]];
         if (SB->max_boosts > 0 && SB->reset_on_hit) {
-            s->enboost[i] = 0;
-            s->ebonus[i] = 0.0f;
+            s->enboost[j] = 0;
+            s->ebonus[j] = 0.0f;
         }
     }
 }
@@ -6073,6 +6238,7 @@ BT_HD static int bt_player_contact_probe(BT_DEVICE BtState* s, int i) {
      * roll, no decaying-slow on the enemy) is registered.  Pure early-out: the
      * tag does not touch the step's physics or RNG. */
     if (s->invulnerable) return 0;
+    if (s->p_hurtbox_frames > 0.0f) return 0;
     if (!s->ealive[i] || s->esup[i]) return 0;
     /* charm:88: a charmed unit's Hitbox is on PET_PROJECTILES, invisible
      * to the player's Hurtbox mask (player.tscn 20). */
@@ -6090,8 +6256,14 @@ BT_HD static void bt_player_contact_phase(BT_DEVICE BtState* s, BT_THREAD float*
     /* the same flush the BT_CONTACT_APPLY_PHASE hook runs (a no-op for the
      * parts the earlier call already consumed) */
     bt_player_hurt_flush(s, r);
+    s->epend = -1;
+    bt_zero_u8(s->e_contact, s->e_used);
     for (int i = bt_enemy_next(s, 0, 1); i < (int)s->e_used; i = bt_enemy_next(s, i + 1, 1)) {
-        if (bt_player_contact_probe(s, i)) { s->epend = (short)i; break; }
+        /* EVERY reported pair, not just the lowest: each one gets its own
+         * deferred handler next frame (see BtState.e_contact). */
+        if (!bt_player_contact_probe(s, i)) continue;
+        s->e_contact[i] = 1;
+        if (s->epend < 0) s->epend = (short)i;
     }
 }
 
@@ -6185,7 +6357,17 @@ BT_HD static void bt_enemy_dying_step(BT_DEVICE BtState* s) {
             bt_enemy_set_dying(s, j, 0);
             /* the animation method key fires: free_entity()/add_node_to_pool
              * takes the node out of the tree, so the observation stops seeing
-             * it from this frame on. */
+             * it from this frame on.  Unit._integrate_forces_velocity is a NODE
+             * member (unit.gd:149-155) and survives the pooling, so the value
+             * cached for this frame is what the respawn's first step will
+             * integrate: hand it to the instance (pool_lastvx/vy) instead of
+             * dropping it with the slot. */
+            unsigned short inst = s->e_dead_inst[j];
+            if (inst != (unsigned short)BT_POOL_NO_INST) {
+                s->pool_lastvx[inst] = s->edvx[j];
+                s->pool_lastvy[inst] = s->edvy[j];
+            }
+            s->e_dead_inst[j] = (unsigned short)BT_POOL_NO_INST;
             s->edvx[j] = 0.0f; s->edvy[j] = 0.0f;
             s->edkx[j] = 0.0f; s->edky[j] = 0.0f;
             s->edpos[j] = 0.0f; s->edspd[j] = 0.0f;
@@ -6270,9 +6452,130 @@ BT_HD static void bt_wave_tick_timer_step(BT_DEVICE BtState* s) {
 
 /* One tick. action: 0 hold/1..8 move during combat; 0..3 buy, 4 reroll in the
  * shop (8 skips); 0..3 chooses a queued end-of-wave upgrade. */
+/* Item-area callbacks delivered by Physics2DServer::flush_queries.
+ * The bridge records AFTER the query flush and BEFORE the next node walk.
+ * bt_core_step advances that walk, then publishes the next flush before its
+ * returned observation. This pass therefore runs at the snapshot boundary.
+ * Geometry: updated player/items, monitorable flags from this walk, and the
+ * lagged NPC Area poses in ehx/ehy and pet_hx/pet_hy (not integrated bodies).
+ * A newly claimed item only homes on the NEXT walk. The pinned-engine moving
+ * player/NPC oracles distinguish detection poses from callback-time Node poses.
+ * Handler order here: player consumables, evil_mob gold, player gold, pet gold. */
+BT_HD static void bt_item_callback_pass(BT_DEVICE BtState* s) {
+    /* Non-combat core steps advance menu actions, not arena item physics.
+     * The shop is a separate scene; upgrades are Main's UI after EndWaveTimer
+     * (main.gd:1075-1125), not a separate Player-less scene. Do not turn retained
+     * slot storage into fresh pickup callbacks during either menu phase.
+     * A dead player's areas are disabled separately (player.gd:619-639), while
+     * surviving mobs and pets can still receive their own area callbacks. */
+    if (s->phase != 0) return;
+    const int player_live = s->hp > 0.0f ? 1 : 0;
+    if (s->end_wave_active) {
+        /* The wave-end window's own flushed callbacks: the GoldBag's gold area and
+         * the player's ItemPickupArea for the consumables main.gd:1005-1010 handed
+         * to a live player.  Their flight is bt_loot_wave_end_step, later in the
+         * frame. */
+        bt_loot_wave_end_query(s, player_live);
+        return;
+    }
+    /* After die() the player's two areas are inert (player.gd:619-639), so its own
+     * claims and takes are skipped below -- but the evil_mobs' and the pets' own
+     * areas are nodes of THEIR scenes and keep firing, and only their
+     * player-steal clauses (which compare against the player's magnet area) stop
+     * with it. */
+    float attract = bt_scalar_attract_radius(s);
+
+    /* 1. consumables: the player's ItemAttractArea claim (its health gate) and the
+     * ItemPickupArea take (player.gd:1005-1013, 1015-1035; consumable.gd:9-11
+     * pickup() + main.gd:667-698 on_consumable_picked_up). */
+    for (int i = 0; player_live && i < (int)s->con_used; i++) {
+        if (!s->conalive[i]) continue;
+        /* Item.monitorable is FALSE until the idle phase's own step turns it on
+         * (item.gd:26-45 reset() -> set_deferred("monitorable", false)), and an
+         * Area2D only reports peers that are monitorable, so before that step
+         * neither the player's magnet nor its pickup can see the item. */
+        if (s->con_arc[i][BT_LOOT_ARC_MON] != 0.0f && s->hp < s->p_max_hp &&
+            bt_loot_player_attract_overlap(s->px, s->py, attract, s->conx[i], s->cony[i], 0.0f))
+            s->con_attr[i] = 1;
+        if (s->con_arc[i][BT_LOOT_ARC_MON] != 0.0f &&
+            (s->con_attr[i] == 0 || s->con_attr[i] == 1) &&
+            bt_loot_player_pickup_overlap(s->px, s->py, s->conx[i], s->cony[i], 0.0f))
+            bt_loot_consumable_take(s, i);
+    }
+
+    /* 2. evil_mob gold areas (the claim and the eat). */
+    bt_mob_gold_query(s, player_live);
+
+    /* 3. the player's gold areas (player.gd:1026-1035): steal a mob's gold when
+     * the player is closer AND inside its magnet area, claim an unowned/unclaimed
+     * gold (`attracted_by == null`, or an instant_gold_attracting drop which homes
+     * from any distance), then the ItemPickupArea bank.  Gold/XP are 1:1
+     * (main.gd:844-854). */
+    for (int m = 0; player_live && m < (int)s->mat_used; m++) {
+        if (!s->matalive[m]) continue;
+        if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;   /* a pet owns it */
+        if (s->mat_mob[m] >= 0) {
+            int om = (int)s->mat_mob[m];
+            if (!s->ealive[om] || s->eneutral[om]) {
+                /* item.gd:62-66: the attractor died -> released. */
+                s->mat_mob[m] = -1;
+                s->mat_attr[m] = 0;
+                s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
+            } else if (bt_loot_player_attract_overlap(s->px, s->py, attract,
+                                                      s->matx[m], s->maty[m], s->mat_rot[m])) {
+                /* (this whole loop only runs for a live player: its area is the
+                 * one that steals, player.gd:1026-1030) */
+                float pdx = s->px - s->matx[m], pdy = s->py - s->maty[m];
+                float pd2 = pdx * pdx + pdy * pdy;
+                float mdx = s->ehx[om] - s->matx[m], mdy = s->ehy[om] - s->maty[m];
+                if (pd2 < mdx * mdx + mdy * mdy) {
+                    s->mat_mob[m] = -1;      /* the player steals it */
+                    s->mat_attr[m] = 0;
+                }
+            }
+        }
+        if (s->mat_mob[m] >= 0) continue;   /* an evil_mob owns and moves it */
+        /* The area claim carries the same monitorable gate as the consumable
+         * one; the instant_gold_attracting drop does NOT -- main.gd:738-746 sets
+         * `attracted_by` directly at spawn, so it homes from any distance without
+         * waiting for the idle phase (that is what mat_home records). */
+        if (s->mat_home[m] ||
+            (s->mat_arc[m][BT_LOOT_ARC_MON] != 0.0f &&
+             bt_loot_player_attract_overlap(s->px, s->py, attract,
+                                            s->matx[m], s->maty[m], s->mat_rot[m])))
+            s->mat_attr[m] = 1;
+        if (s->mat_arc[m][BT_LOOT_ARC_MON] != 0.0f &&
+            (s->mat_attr[m] == 0 || s->mat_attr[m] == 1) &&
+            bt_loot_player_pickup_overlap(s->px, s->py, s->matx[m], s->maty[m], s->mat_rot[m])) {
+            int val = bt_scalar_gold_pickup(s, (int)s->matval[m]);
+            bt_drain_death_events(s);
+            s->materials += (float)val;
+            bt_progress_add_xp(s, (float)val);
+            s->matalive[m] = 0;
+            s->matcount--;
+            s->mat_attr[m] = 0;
+            s->mat_by[m] = 0;
+            s->mat_home[m] = 0;
+        }
+    }
+
+    /* 4. pet gold areas (the Lootworm's own claim/eat plus the player's steal). */
+    bt_pet_gold_query(s, player_live);
+}
+
 BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
                         BT_THREAD float* reward, BT_THREAD float* terminal) {
     float r = 0.0f;
+    /* Materials/Consumables containers precede the Player's node walk. Their
+     * homing target is its entry pose, not the movement performed below.
+     * Retail seed-2 gold motion at ticks 257-261 measures this directly. */
+    const float item_player_x = s->px, item_player_y = s->py;
+    /* Potential-based shaping, start-of-transition Phi (see brotato_reward.h).
+     * bt_reward_phi writes the per-group decomposition into rw_p0; the matching
+     * F = gamma*Phi(s') - Phi(s) is added at each exit below. With no configured
+     * weights bt_reward_shaping returns exactly 0.0f. */
+    float rw_p0[BT_RW_NTERMS];
+    (void)bt_reward_phi(s, rw_p0);
     /* Frame boundary: the deferred MessageQueue flush of the RunData
      * _physics_process emit and the StatsManager _physics_process refresh of the
      * previous frame (bt_player_stat_sync_step).  Runs before the shop/level-up
@@ -6281,12 +6584,39 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
     BT_SERIAL( bt_player_stat_sync_step(s); );
     BT_SERIAL( if (s->hp < 0.0f) s->hp = 0.0f; );
 
-    /* Potential-based shaping, start-of-transition Phi (see brotato_reward.h).
-     * bt_reward_phi writes the per-group decomposition into rw_p0; the matching
-     * F = gamma*Phi(s') - Phi(s) is added at each exit below. With no configured
-     * weights bt_reward_shaping returns exactly 0.0f. */
-    float rw_p0[BT_RW_NTERMS];
-    (void)bt_reward_phi(s, rw_p0);
+    /* Deferred melee hitbox scans, with the previous frame's pose and against
+     * the enemy bodies as they still stand here -- the engine's Area2D reports
+     * the pair one frame after the state that formed it (wpn_melee_scan_* in
+     * brotato_state.h records the measurement).  Runs before the enemy pass and
+     * before bt_spawn_poll, like the physics step that owns the report. */
+    bt_melee_scan_deferred(s);
+
+    /* Measured history of this site, so the ordering is not re-litigated:
+     *   - the itemsfx phase was tried here too ([melee drain, hurt, itemsfx] at
+     *     the boundary): melee passes 192/0 but test_brotato_core gains a failure
+     *     in [72] "wave events preserve first-time versus repeat queue order",
+     *     so the explosion phase cannot move -- its position after the deferred
+     *     shots is pinned by the wave-event queue order;
+     *   - the contact SCAN stays at core.h:7603 (it must read the post-enemy-pass
+     *     node positions, the pair resolution) and the deferred shots stay late
+     *     (their slot-ordered FIFO);
+     *   - the hurt delivery here moves the spawns' utils-RNG draws with it
+     *     (bt_explode -> bt_item_expl_char_explode rolls the chance and two
+     *     bounded offsets), so any test that pins a synthetic RNG outcome across
+     *     this move is testing the stream, not the timing.
+     * NOT LANDED, and now REFUTED BY THE ACCEPTANCE SWEEP (measured 2026-11-09):
+     * hoisting only the hurt delivery to this boundary fixes the Knight capture's
+     * row-492 spawn speed roll (42.7237 -> the engine's 42) and its twelfth hit
+     * event, passes test_brotato_contact_timing (24/24, once its decaying-slow
+     * expectation accounts for the single decay step -- see its comment) and keeps
+     * the melee suite at 192/0 -- but it REGRESSES EVERY capture in the sweep:
+     * 610->597, 854->286 (twice), 1119->1039 (three times), 280->279, with only
+     * script_shops unchanged at 1415.  Moving just this one queue member is a
+     * stream SHIFT, not the engine's order: it makes the Knight draws land right
+     * while displacing the enemy-block draws that gate every other capture.  The
+     * engine's queue has more members than this one, and the sweep -- not a single
+     * oracle -- is what decides.  Re-attempt only with the complete queue, and
+     * gate it on the whole sweep being >= the baseline table. */
 
     /* A GO pressed on a previous shop frame.  base_shop.gd:339-349 ends the
      * handler chain in get_tree().change_scene(MenuData.game_scene), and
@@ -6317,8 +6647,8 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
          * s->shop_go_pending/s->done, which are identical on every lane, so the
          * whole tick leaves through the same branch. */
         BT_SERIAL({
-            s->time_left -= BT_DT;
-            if (s->time_left < 0.0f) s->time_left = 0.0f;
+            s->time_left -= (bt_clock_t)BT_DT;
+            if (s->time_left < (bt_clock_t)0.0f) s->time_left = (bt_clock_t)0.0f;
             *reward = bt_reward_shaping(s, rw_p0, 0);
             s->episode_return += *reward;
             /* Same fail-closed latch as the shop and combat paths: the frame
@@ -6349,31 +6679,34 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
     }
     if (action < 0) action = 0;
     if (action > BT_ACTIONS - 1) action = BT_ACTIONS - 1;
+    /* --- Timer rank (SceneTree::iteration's "physics_process_internal" pass):
+     * the burning tick, BEFORE this frame's group pass and BEFORE the deferred
+     * area hits.  See the BT_TIMER_PHASE definition. --- */
+    BT_COOP( BT_TIMER_PHASE(s, &r); );
+    BT_SERIAL({
+        /* Timer stores binary64 but exposes float time_left. WaveManager only
+         * evaluates groups when that getter's integer part changes. */
+        if (!s->end_wave_active) {
+            float remaining;
+#if BT_RNG_HAS_F64
+            remaining = (float)((double)s->wave_duration -
+                        (double)(s->tick_in_wave + 1) * (double)BT_DT);
+#else
+            BtRngF64 passed = bt_rf64_mul_ff((float)(s->tick_in_wave + 1), BT_DT);
+            passed.sign ^= 1u;
+            remaining = bt_rf64_to_float(bt_rf64_add(bt_rf64_from_float(s->wave_duration), passed));
+#endif
+            if ((int)remaining != s->group_last_second) {
+                s->group_last_second = (int)remaining;
+                bt_fire_groups(s, s->wave_duration - remaining);
+            }
+        }
+    });
 
-    /* Deferred birth boundary (entity_spawner.gd:319-331 call_deferred("birth")
-     * -> on_entity_birth_timeout -> spawn_entity): the source flushes the
-     * deferred queue at the END of a frame, i.e. BETWEEN the physics step of
-     * frame T-1 and the step of frame T.  In this single-pass core the frame
-     * boundary is the top of the frame, so a birth that counts out in frame
-     * T-1 activates here, BEFORE bt_phys_step -- the newborn's first live
-     * snapshot is therefore the post-step position (Godot integrates it in the
-     * same step as every older actor; a wall overlap is solved on that first
-     * snapshot instead of one frame later).  bt_birth_advance (below) runs in
-     * the frame the birth countdown reaches zero, exactly as the source's
-     * EntityBirth._physics_process does.
-     *
-     * The spawner's own drain pass (entity_spawner.gd:52-75) runs FIRST.  Both
-     * events belong to the spawner's frame -- the drain inside its
-     * _physics_process walk, the boundary in the deferred `birth()` call that
-     * walk queues -- so the drain's global words (the four owner-queue shuffles
-     * plus the EntityBirth rotation draws of whatever it drains) are consumed
-     * BEFORE every instance()/_ready/init draw of the enemies this boundary
-     * activates.  Draining after the boundary (the historical order here) took
-     * a flushed enemy's init draws from three words early on every frame whose
-     * drain lands on the same tick: with the Demon's Ghost Scepter that put the
-     * first wave-1 enemy's `_speed_rand_value` on 22 instead of the source's 12
-     * (speed 272 instead of the captured 262) while every per-frame draw COUNT
-     * still matched. */
+    /* Main::iteration: query flush -> node callbacks -> MessageQueue flush ->
+     * physics step (main.cpp:2389-2408). The spawner drains during the node
+     * walk; deferred projectile hits, births and pool returns run later, in
+     * that order, before weapon deferred shoots and the ensuing physics step. */
     BT_SERIAL({
     /* entity_spawner.gd:117-119 _physics_process early-returns on _cleaning_up,
      * which clean_up_room (:580-581) sets for the whole wave-end window
@@ -6391,20 +6724,10 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
         bt_spawn_poll(s);
         s->cur_spawn_delay = 0;
     }
-    bt_birth_flush(s);
     }
-
-    bt_enemy_pool_step(s);
-    bt_neutral_uid_step(s);   /* same 1.0 s ring as the enemy pool (entity.gd:68-100) */
-    /* the structure/pet half of the same pool: a Structure.deferred_die() node
-     * dies when its 3.0 s timer elapses (structure.gd:69-76), so a cap-evicted
-     * structure reaches its scene's stack 4.0 s after the eviction. */
-    bt_struct_pool_tick(s);
+    /* SceneTree's process-group snapshot excludes births attached this walk. */
+    bt_birth_advance(s);
     });
-    /* Godot advances bodies before Node._physics_process. Unit's previous
-     * _integrate_forces_velocity therefore drives this step; AI below caches
-     * the NEXT step's velocity. A fresh body starts with zero velocity. */
-    BT_COOP( bt_phys_step(&s->phys); );
     BT_SERIAL({
     for (int i = bt_enemy_next(s, 0, 1); i < (int)s->e_used; i = bt_enemy_next(s, i + 1, 1)) {
         if (!s->ealive[i]) continue;
@@ -6412,8 +6735,19 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
          * still at the position this step's integration started from -- the
          * Node transform the server has not pushed back yet (BtState.ehx). */
         s->ehx[i] = s->ex[i]; s->ehy[i] = s->ey[i];
-        s->ex[i] = s->phys.bodies[i].pos.x;
-        s->ey[i] = s->phys.bodies[i].pos.y;
+        if (!s->eneutral[i]) {
+            BtVec2 target = bt_v2zero();
+            int has_target = bt_enemy_force_target(s, i, &target);
+            int locked = s->ebeh[i] == BT_BEH_CHARGE &&
+                         (s->ewind[i] == 1 || s->echarge[i] > 0.0f);
+            /* unit.gd:164-212: commit the previous command and clamp/snap its
+             * body before the node walk computes this frame's new command. */
+            BtIntegrateResult integrated = bt_integrate_forces(
+                s->phys.bodies[i].pos, s->phys.bodies[i].vel, BT_DT,
+                0.0f, 0.0f, BT_ARENA_W, BT_ARENA_H, has_target, target, 1, locked);
+            s->phys.bodies[i].pos = integrated.origin;
+            s->phys.bodies[i].vel = integrated.velocity;
+        }
     }
     });
     /* --- player movement: RigidBody2D KINEMATIC, two test_motion calls --- */
@@ -6446,16 +6780,29 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
          * `p_motion` PLUS the shift the STEP-1 free-body recovery made to
          * body_transform (space_2d_sw.cpp:1207-1209), not the raw p_motion: a body
          * resting inside the 0.08 test-motion margin of a wall is recovered away
-         * from it every frame, and on the frame it moves off that wall the rest
-         * query then reports nothing (safe stays 1, best_len 0 -> collided false)
-         * while the recovery term is still in result.motion.  Adding raw `motion`
-         * in the not-colliding branch dropped it: measured on demon1b_full tick
-         * 199 (player leaving the top wall) the game moved y +5.311707 and the
-         * sim +5.303303, and that 0.008404 px rode the rest of the episode.  Both
+         * from it every frame, and that recovery term rides result.motion even on
+         * the frames whose cast completes untouched.  Adding raw `motion` in the
+         * not-colliding branch dropped it: measured on demon1b_full tick 199
+         * (player leaving the top wall) the game moved y +5.311707 and the sim
+         * +5.303303, and that 0.008404 px rode the rest of the episode.  Both
          * calls therefore take res.motion unconditionally. */
-        bt_phys_test_body_motion(&s->phys, &player, motion, 0.08f, &res);
+        int player_collided = bt_phys_test_body_motion(&s->phys, &player, motion, 0.08f, &res);
         player.pos = bt_v2add(player.pos, res.motion);
-        if (res.collided) {
+        /* unit.gd:151 branches on `is_colliding`, which is the SCRIPT-LEVEL
+         * test_motion wrapper and NOT the server's own collided flag (see
+         * bt_phys_test_motion_colliding).  The two disagree whenever the STEP-1
+         * recovery put the body back inside the 0.08 margin while the STEP-2 cast
+         * swept the WHOLE p_motion untouched: the engine still reports the resting
+         * contact (collided true, so the recovery is in res.motion) but leaves
+         * collision_safe_fraction at exactly 1.0, and unit.gd:151 must then SKIP
+         * the slide call.  Measured on the pinned engine (Godot 3.7-dev1, circle
+         * r24 at offset (0,-12), margin 0.08) with the player pinned against the
+         * top arena wall by an up-push: moving right gives collided=true,
+         * collision_safe_fraction=1.0 and motion=(7.5, 0.008404) from exactly ONE
+         * test_motion call -- 7.5 px of x.  Driving the slide off res.collided
+         * instead ran the second call and advanced x 15 px, which is the tick-163
+         * divergence of the current capture (game x 1031.5, sim x 1039). */
+        if (bt_phys_test_motion_colliding(&res, player_collided)) {
             BtVec2 slide = bt_v2sub(vel, bt_v2mul(res.collision_normal, bt_v2dot(vel, res.collision_normal)));
             bt_phys_test_body_motion(&s->phys, &player, bt_v2mul(slide, BT_DT), 0.08f, &res);
             player.pos = bt_v2add(player.pos, res.motion);
@@ -6522,32 +6869,14 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
     if (s->hp < s->p_max_hp * 0.85f) r += R_REGEN;
     });
 
-    /* entity_birth.gd:83-106 countdown.  The drain pass that feeds new births
-     * runs at the TOP of this frame (entity_spawner.gd's own _physics_process,
-     * ahead of the deferred birth boundary it queues), and it still precedes
-     * this frame's group firing, so a group that fires now is collected by the
-     * next poll (source ordering: a wave-1 group at timing 1 s fires on frame
-     * 60, its first birth starts on frame 63 and activates on frame 123).  The
-     * countdown itself stays after the drain: the source's EntityBirth nodes
-     * are walked after the spawner's callback. */
+    /* Player-node interval effects run after the player's movement callback. */
     BT_SERIAL({
     (void)bt_scalar_hot_tick(s);
     (void)bt_scalar_lose_hp_tick(s);
     (void)bt_scalar_alien_eyes_tick(s);
-    /* entity_birth.gd:83-106 countdown, run AFTER the drain pass.  The source's
-     * EntityBirth node is added to the tree from EntitySpawner._physics_process
-     * and is visited by that same callback walk, so its first decrement is the
-     * frame it was created in; a birth queued on frame F is ready on F+59. */
-    bt_birth_advance(s);
 
-    const float elapsed = s->wave_duration - s->time_left;
-    if (!s->end_wave_active) bt_fire_groups(s, elapsed);
     });
 
-    /* --- Timer rank (SceneTree::iteration's "physics_process_internal" pass):
-     * the burning tick, BEFORE this frame's group pass and BEFORE the deferred
-     * area hits.  See the BT_TIMER_PHASE definition. --- */
-    BT_COOP( BT_TIMER_PHASE(s, &r); );
 
     /* --- enemy update: cached velocity (PhysicsMath) -> body.vel --- */
     BT_SERIAL({
@@ -6557,17 +6886,29 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
          * birth boundary): Godot does not visit the freshly added node in this
          * frame's _physics_process walk, so the source runs no Unit update for
          * it yet -- no movement input and no attack-timer tick.  Its body has
-         * already been integrated by this frame's bt_phys_step (commanded
-         * velocity 0 + the contact solver), so it keeps that post-step position
-         * and a zero commanded velocity; the first Unit update follows next
-         * frame, exactly one frame after the source's first step. */
-        if (s->e_hold_tick[i] == (unsigned short)s->ticks) {
-            s->phys.bodies[i].vel = bt_v2zero();
+         * already been integrated by this frame's bt_phys_step, so it keeps
+         * that post-step position, and the command for the NEXT step is the
+         * velocity the Unit still carries from before the spawn:
+         * Unit._integrate_forces_velocity is a node member (unit.gd:149-155,
+         * read back by _integrate_forces at the call_queries boundary), so a
+         * REUSED node carries its previous life's last value -- the frozen
+         * pool_lastvx/pool_lastvy seeded by bt_spawn_kind_at -- while a FRESH
+         * node starts at zero (a new Body2DSW has no velocity and its script
+         * member defaults to zero).  That is why the source's first live row
+         * shows the birth position for both cases but the row after it moves
+         * only a reused node's leftover (measured: seed-3 pooled baby_alien
+         * newborn moves 0.0449 px on the frame after it appears, 0.81x the last
+         * observed step of its previous life's death drift, in that drift's
+         * direction; the fresh newborn stays put). */
+        if (s->e_hold_tick[i] == s->ticks) {
+            s->phys.bodies[i].vel = bt_v2(s->edvx[i], s->edvy[i]);
+            s->e_cmdvx[i] = s->edvx[i]; s->e_cmdvy[i] = s->edvy[i];
             s->phys.bodies[i].active = 1;
             continue;
         }
         if (s->eneutral[i]) {
             s->phys.bodies[i].vel = bt_v2zero();
+            s->e_cmdvx[i] = 0.0f; s->e_cmdvy[i] = 0.0f;
             continue; /* Neutral has no enemy attack/state/boost behavior. */
         }
         int kind = s->ekind[i];
@@ -6845,10 +7186,18 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
             }
         }
 
-        /* contact-damage suppression (enemy.gd:99-105): the scaled stored
-         * knockback magnitude strictly exceeds the movement-input magnitude. */
+        /* contact-damage suppression (enemy.gd:100): the scaled stored knockback
+         * magnitude strictly exceeds the movement-input magnitude, where the
+         * movement input is `get_move_input()` = `_current_movement.normalized()
+         * * get_move_speed()` (unit.gd:218-219) and `get_move_speed()` is
+         * `max(0.0, current_stats.speed + bonus_speed + decaying_bonus_speed)`
+         * (unit.gd:222-223).  The decaying term is therefore part of the compared
+         * magnitude -- it is the SAME expression the frame's own velocity uses
+         * (bt_next_velocity below receives s->edecay[i]); passing 0.0f here
+         * dropped the term and let a decaying-slowed unit keep its hitbox
+         * ENABLED (enemy.gd:102-105) exactly while the slow was at its largest. */
         BT_CONST_PTR(BtBodyPhysics) G = bt_kgeom(s, i);
-        BtVec2 mv = can_move ? bt_move_input(movement, s->espd[i], bonus, 0.0f) : bt_v2zero();
+        BtVec2 mv = can_move ? bt_move_input(movement, s->espd[i], bonus, s->edecay[i]) : bt_v2zero();
         BtVec2 kb = bt_v2mul(bt_v2(s->ekbx[i], s->ekby[i]), bt_knockback_scale(G->knockback_resistance));
         s->esup[i] = (bt_v2lensq(kb) > bt_v2lensq(mv)) ? 1 : 0;
 
@@ -6858,11 +7207,17 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
         BtVec2 vel = bt_next_velocity(can_move ? movement : bt_v2zero(), s->espd[i], bonus,
                                       s->edecay[i], G->knockback_resistance, stored, &out_stored);
         s->ekbx[i] = out_stored.x; s->ekby[i] = out_stored.y;
-        /* unit.gd:156-162: bonus-speed decay AFTER this tick's velocity */
-        if (s->edecay[i] > 0.0f) s->edecay[i] = bt_maxf(s->edecay[i] - 60.0f * BT_DT, 0.0f);
-        else if (s->edecay[i] < 0.0f) s->edecay[i] = bt_minf(s->edecay[i] + 60.0f * BT_DT * 5.0f, 0.0f);
-        s->phys.bodies[i].pos = bt_v2(s->ex[i], s->ey[i]);
-        s->phys.bodies[i].vel = vel;
+        /* unit.gd:158-161: bonus-speed decay AFTER this tick's velocity.  The
+         * accumulator is binary64 (bt_decay_t, brotato_physics_math.h) and the
+         * steps are 60 * (double)BT_DT and that * 5 -- 1.0000000521540642 and
+         * 5.000000260770321, not exact 1.0 / 5.0 -- so the sum and the
+         * max/min with 0.0 stay in the accumulator's precision. */
+        if (s->edecay[i] > (bt_decay_t)0.0) {
+            s->edecay[i] = bt_decay_maxf(s->edecay[i] - (bt_decay_t)BT_DECAY_STEP_POS, (bt_decay_t)0.0);
+        } else if (s->edecay[i] < (bt_decay_t)0.0) {
+            s->edecay[i] = bt_decay_minf(s->edecay[i] + (bt_decay_t)BT_DECAY_STEP_NEG, (bt_decay_t)0.0);
+        }
+        s->e_cmdvx[i] = vel.x; s->e_cmdvy[i] = vel.y;   /* Unit._integrate_forces_velocity */
         s->phys.bodies[i].active = 1;
         /* the deferred death boundary has already queued the spawned child, so
          * the egg dies after this frame's slot update (slasher_egg.gd:4-6). */
@@ -6874,6 +7229,9 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
      * produced here, exactly where a live slot's is. */
     bt_enemy_dying_step(s);
     });
+    unsigned int live_before_deferred[(BT_MAX + 31) / 32];
+    for (int w = 0; w < (BT_MAX + 31) / 32; ++w)
+        live_before_deferred[w] = s->e_live_bits[w];
 
     BT_SERIAL( if (BT_MOVE_X[action] != 0.0f) s->player_facing = BT_MOVE_X[action] > 0.0f ? 1 : -1; );
     /* A stat that feeds a weapon changed (item acquired, upgrade, temp stat
@@ -6885,6 +7243,12 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
      * speed takes effect immediately, like the next StatsManager frame did. */
     BT_SERIAL( if (s->wpn_dirty) { bt_weapon_stats_changed(s); s->wpn_dirty = 0; } );
     BT_COOP( BT_WPROJ_PHASE(s, &r); );
+    BT_SERIAL({
+        if (!s->end_wave_active) bt_birth_flush(s);
+        bt_enemy_pool_step(s);
+        bt_neutral_uid_step(s);
+        bt_struct_pool_tick(s);
+    });
     BT_SERIAL({
         bt_melee_step(s, BT_MOVE_X[action] != 0.0f || BT_MOVE_Y[action] != 0.0f, BT_MOVE_X[action]);
         bt_ranged_step(s, BT_MOVE_X[action] != 0.0f || BT_MOVE_Y[action] != 0.0f, s->player_facing);
@@ -6944,101 +7308,45 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
     BT_SERIAL( if (!s->end_wave_active)
     for (int i = 0; i < (int)s->con_used; i++) {
         if (!s->conalive[i]) continue;
-        /* item.gd:26-70 for a dropped consumable: push back to its destination,
-         * 10-frame idle -> monitorable, then the attract step.  Only the player
-         * attracts a consumable (no pet/Area2D does), and a pickup needs
-         * monitorable.  player.gd:1005-1013 (_attract_nearby_consumables) and
-         * player.gd:1015-1025 (_on_ItemAttractArea_area_entered) both require
-         * the player to be MISSING HEALTH: every consumable carries a
-         * ConsumableHealingEffect (fruit/item_box via fruit_effect 3,
-         * legendary_item_box 100), so `is_heal and current_stats.health <
-         * max_stats.health` is the gate on entering the ItemAttractArea, and
-         * _attract_nearby_consumables only runs from the take-damage path
-         * (dmg_taken > 0, health already reduced). */
-        float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-        float dx = ax - s->conx[i], dy = ay - s->cony[i];
-        float d2 = dx * dx + dy * dy;
-        float attract = bt_scalar_attract_radius(s);
-        if (s->hp < s->p_max_hp && d2 <= attract * attract) s->con_attr[i] = 1;
+        /* item.gd:26-70's own movement for a dropped consumable: push back to its
+         * destination, the 10-frame idle phase that turns `monitorable` on, then
+         * the attract step toward the owner from the previous query flush.
+         * The next callbacks run at the returned-snapshot boundary below.
+         * Only the player attracts a consumable (player.gd:1005-1013). */
+        float ax = item_player_x, ay = item_player_y + BT_ATTRACT_Y;
+        /* item.gd:62-66: an item whose attractor is a DEAD player clears it and
+         * stops (the player's own `dead` flag is exactly the hp<=0 the run-lost
+         * path uses), so pass that through. */
         (void)bt_loot_item_step(&s->conx[i], &s->cony[i], s->con_arc[i], &s->con_attr[i],
-                                0, ax, ay, BT_DT);
+                                s->hp <= 0.0f ? 1 : 0, ax, ay, BT_DT);
         s->conspd[i] = s->con_arc[i][BT_LOOT_ARC_SPEED];   /* _current_speed */
-        if (s->con_arc[i][BT_LOOT_ARC_MON] == 0.0f) continue;
-        if (s->con_attr[i] != 0 && s->con_attr[i] != 1) continue;
-        /* the pickup circle is ItemPickupArea @ (0,-24), distinct from the
-         * magnet area which is centred on the player root */
-        float pdx = s->px - s->conx[i], pdy = (s->py + BT_PICKUP_Y) - s->cony[i];
-        if (pdx * pdx + pdy * pdy < BT_PICKUP_R * BT_PICKUP_R) {
-            /* consumable.gd:9-11 pickup() + main.gd:667-698
-             * on_consumable_picked_up: the shared take helper (brotato_loot.h)
-             * so the wave-end clean-up (main.gd:1005-1010) takes exactly the
-             * same draws and applies the same effects as a walk-over pickup. */
-            bt_loot_consumable_take(s, i);
-        }
     }
     );
 
     /* --- materials (gold entities): the item.gd lifecycle + pickup ---
-     * item.gd:26-70 for every dropped gold: push-back to its drop destination,
-     * then the 10-frame idle phase that turns `monitorable` on, then the
+     * item.gd:26-70's own movement for every dropped gold: push-back to its drop
+     * destination, the 10-frame idle phase that turns `monitorable` on, then the
      * attract step toward `attracted_by` with _current_speed += 20 per frame.
-     * An item is only pickable while it is monitorable and its attractor is
-     * nobody or the player.  Gold owned by a pet (mat_by != 0, mat_attr == 2) is
-     * stepped and picked up by the Lootworm's own areas (bt_pet_gold), never
-     * here; gold owned by an evil_mob (mat_mob >= 0) is stepped and eaten by
-     * bt_enemy_lifecycle_tick, except that the player's area STEALS it when the
-     * player is strictly closer than the mob (player.gd:1028-1029).
-     * Gold/XP are 1:1 at pickup (main.gd:844-854). */
+     * The flushed area callbacks that claim a gold, steal one from an evil_mob,
+     * or bank it (bt_scalar_gold_pickup -> materials + 1:1 XP, main.gd:844-854)
+     * run at the returned-snapshot boundary. Gold owned by a pet
+     * (mat_by != 0, mat_attr == 2) is moved by bt_pet_gold_step, and gold owned by
+     * an evil_mob (mat_mob >= 0) by bt_enemy_lifecycle_tick, so this pass only
+     * moves the player's own gold. */
     BT_SERIAL({
     bt_enemy_lifecycle_tick(s);
     /* The wave-end window uses bt_loot_wave_end_step instead: the gold target is
-     * the GoldBag and the pickup banks bonus_gold (no draw, no XP). */
+     * the GoldBag; banking runs at the returned-snapshot query flush. */
     if (!s->end_wave_active)
     {
-        float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-        float attract = bt_scalar_attract_radius(s);
+        float ax = item_player_x, ay = item_player_y + BT_ATTRACT_Y;
         for (int m = 0; m < (int)s->mat_used; m++) {
             if (!s->matalive[m]) continue;
             if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;   /* a pet owns it */
-            float dx = ax - s->matx[m], dy = ay - s->maty[m];
-            float d2 = dx * dx + dy * dy;
-            if (s->mat_mob[m] >= 0) {
-                int om = (int)s->mat_mob[m];
-                if (!s->ealive[om] || s->eneutral[om]) {
-                    /* item.gd:62-66: the attractor died -> released (a culled
-                     * mob never ran the death hook). */
-                    s->mat_mob[m] = -1;
-                    s->mat_attr[m] = 0;
-                    s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
-                } else if (d2 <= attract * attract) {
-                    float mdx = s->ex[om] - s->matx[m], mdy = s->ey[om] - s->maty[m];
-                    if (d2 < mdx * mdx + mdy * mdy) {
-                        s->mat_mob[m] = -1;      /* the player steals it */
-                        s->mat_attr[m] = 0;
-                    }
-                }
-            }
-            if (s->mat_mob[m] >= 0) continue;   /* an evil_mob owns and steps it */
-            /* the player's ItemAttractArea (radius 150) claims it; an
-             * instant_gold_attracting drop (mat_home) homes from any distance */
-            if (s->mat_home[m] || d2 <= attract * attract) s->mat_attr[m] = 1;
+            if (s->mat_mob[m] >= 0) continue;                         /* a mob owns it */
+            /* item.gd:62-66: a dead player is a dead attractor. */
             (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m], &s->mat_attr[m],
-                                    0, ax, ay, BT_DT);
-            if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;    /* not monitorable yet */
-            if (s->mat_attr[m] != 0 && s->mat_attr[m] != 1) continue;
-            /* ItemPickupArea @ (0,-24) (distinct from the magnet area at the
-             * player root) */
-            float pdx = s->px - s->matx[m], pdy = (s->py + BT_PICKUP_Y) - s->maty[m];
-            if (pdx * pdx + pdy * pdy > BT_PICKUP_R * BT_PICKUP_R) continue;
-            int val = bt_scalar_gold_pickup(s, (int)s->matval[m]);
-            bt_drain_death_events(s);
-            s->materials += (float)val;
-            bt_progress_add_xp(s, (float)val);
-            s->matalive[m] = 0;
-            s->matcount--;
-            s->mat_attr[m] = 0;
-            s->mat_by[m] = 0;
-            s->mat_home[m] = 0;
+                                    s->hp <= 0.0f ? 1 : 0, ax, ay, BT_DT);
         }
     }
     });
@@ -7047,7 +7355,7 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
      * Timer with the default 1 s wait_time, so it fires once per whole second of
      * wave time (tick_in_wave % 60 == 0, cur_time = tick_in_wave / 60). The tick
      * queues the entities; nothing is instantiated until the spawner poll. --- */
-    BT_SERIAL( if (!s->end_wave_active && s->tick_in_wave > 0 && s->tick_in_wave % 60 == 0)
+    BT_SERIAL( if (!s->end_wave_active && s->tick_in_wave > 0 && (s->tick_in_wave + 2) % 60 == 0)
         bt_structure_timer(s); );
 
     /* pet motion + interaction zones (brotato_pet_motion.h): movement for every
@@ -7250,13 +7558,36 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
      * Bull-explosion kills on tick 279 (5 -> 3 enemies) -- exactly ONE frame
      * apart, never two.
      *
-     * Same MessageQueue boundary bt_birth_flush is placed at the top of the
-     * frame for (entity_spawner.gd:319-331 call_deferred("birth")).  This block
-     * stays inside the frame's tail rather than at the top because its caller,
-     * SceneTree::iteration's flush, itself follows every _physics_process of the
-     * iteration (scene_tree.cpp:603-609): the explosion must spawn at the
-     * player's post-move position, exactly as the source's flush uses it. --- */
+     * The deferred callback runs after node callbacks and before the physics
+     * step, so the explosion uses the player's post-move position. --- */
     BT_COOP( BT_CONTACT_APPLY_PHASE(s, &r); );
+    /* The same flush continues with the deferred shots (weapon.gd:192-194
+     * call_deferred("deferred_shoot") for EVERY Weapon, melee and ranged): the
+     * hurt handler was queued first (flush_queries precedes iteration), so its
+     * two draws precede every shot's.  The FIFO is SLOT ORDER -- each Weapon is
+     * a direct child of the container, added in acquisition order
+     * (player.gd:376-390), so the physics_process group walk and its
+     * call_deferred order follow the dense slot order -- so ONE slot-ordered
+     * pass interleaves the ranged and melee halves, exactly as the source's
+     * single MessageQueue does.  Serial: it draws from the global stream and
+     * mutates the weapon world. */
+    BT_SERIAL({
+    int fcount = (int)s->wpn_count;
+    if (fcount > BT_SLOTS) fcount = BT_SLOTS;
+    /* The flush's FIRST queued calls are the deferred timeouts and the deferred
+     * hurt handlers queued before this frame's _physics_process; the weapon-hit
+     * deliveries queued during the PREVIOUS frame's physics (unit.gd:610-611)
+     * come next, and this frame's own deferred shots last.  Draining here is
+     * what makes a melee overlap damage exactly one frame later. */
+    bt_melee_mhit_drain(s);
+    fcount = (int)s->wpn_count;
+    if (fcount > BT_SLOTS) fcount = BT_SLOTS;
+    for (int fslot = 0; fslot < fcount; fslot++) {
+        bt_ranged_flush_slot(s, fslot);
+        bt_melee_flush_slot(s, fslot);
+    }
+    });
+
 
     /* position-based item explosions (rocket turret / landmines / BotOMine
      * bombs / explode_on_consumable / explode_on_death): age the pool, expire
@@ -7315,6 +7646,10 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
      * above crosses. */
     BT_SERIAL( bt_enemy_fly_flush(s); );
     BT_COOP( BT_CONTACT_PHASE(s, &r); );
+    BT_SERIAL({
+        if (!s->end_wave_active && s->p_hurtbox_frames > 0.0f)
+            s->p_hurtbox_frames -= 1.0f;
+    });
 
     BT_SERIAL( if (s->hp < 0.0f) s->hp = 0.0f; );
     if (s->hp <= 0.0f) {
@@ -7339,7 +7674,7 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
         bt_progress_wave_end_step(s);
     } else {
         s->tick_in_wave++;
-        s->time_left -= BT_DT;
+        s->time_left -= (bt_clock_t)BT_DT;
         /* The bridge observes the game's WaveTimer AFTER this frame's decrement
          * (the observed_time convention above: "the live timer has already
          * advanced for the upcoming step"), so the game's timeout -- its binary64
@@ -7379,9 +7714,6 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
     }
     });
 
-    /* (birth flush moved to the top of this frame: the source's deferred
-     * boundary sits between two physics steps, so the newborn must be stepped
-     * by this frame's bt_phys_step before the snapshot is taken.) */
     BT_SERIAL({
     bt_main_audio_step(s);
     bt_birth_audio_step(s);
@@ -7391,6 +7723,37 @@ BT_HD void bt_core_step(BT_DEVICE BtState* s, int action, BT_DEVICE float* obs,
         bt_maxf(0.0f, 1.0f + s->p_speed_pct * 0.01f));
     bt_player_visual_emit_steps(s, visual_steps);
     });
+    /* weapon.gd:181-185 -- the Player's _physics_process runs before the
+     * physics server integrates this frame, so the weapon angle it stores is
+     * built from the PREVIOUS frame's end positions (verified against the
+     * retail capture: hb_rot(179)=1.60339 equals the angle from the weapon to
+     * the swing target's row-178 position, not its row-179 one).  Place this
+     * before the integration/readback below so the core aims with the same
+     * frame-start positions. */
+    BT_SERIAL( bt_melee_reaim_frame(s); );
+    BT_SERIAL({
+        /* An enemy killed by this walk's deferred hit still performs the
+         * movement commanded before it died; death disables body collision. */
+        for (int i = 0; i < s->e_used; ++i) {
+            if ((live_before_deferred[i >> 5] & (1u << (i & 31))) &&
+                !s->ealive[i] && s->edying[i]) {
+                s->ex[i] += s->phys.bodies[i].vel.x * BT_DT;
+                s->ey[i] += s->phys.bodies[i].vel.y * BT_DT;
+            }
+        }
+    });
+    BT_COOP( bt_phys_step(&s->phys); );
+    BT_SERIAL({
+        for (int i = 0; i < s->e_used; ++i) if (s->ealive[i]) {
+            s->ex[i] = s->phys.bodies[i].pos.x;
+            s->ey[i] = s->phys.bodies[i].pos.y;
+            s->phys.bodies[i].vel = bt_v2(s->e_cmdvx[i], s->e_cmdvy[i]);
+        }
+    });
+    /* Publish the next query flush in the returned snapshot: the bridge records
+     * after that flush, before its next node walk. Detection uses this walk's
+     * item/player poses and the NPC Area poses retained in ehx/pet_hx. */
+    BT_SERIAL( bt_item_callback_pass(s); );
     /* F = gamma*Phi(s') - Phi(s) for this transition (brotato_reward.h).  The
      * next statement's state is still the end-of-transition state: bt_core_reset
      * only runs below, so Phi(s') is read here.  On an episode end Phi is taken

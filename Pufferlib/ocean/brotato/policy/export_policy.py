@@ -185,6 +185,8 @@ def parse_guide_items(sources: dict) -> list:
     """Names of the curated guide items the v4 block reports, in table order."""
     match = _GUIDE_ITEMS.search(sources.get("brotato_core.h", ""))
     if match is None:
+        match = _GUIDE_ITEMS.search(sources.get("brotato_state.h", ""))
+    if match is None:
         raise ExportError("brotato_core.h does not define BT_OBS_GUIDE_ITEMS; "
                           "cannot name the guide-item observation fields")
     names = []
@@ -199,7 +201,7 @@ def parse_guide_items(sources: dict) -> list:
     return names
 
 
-def parse_action_bounds(defined: dict, sources: dict) -> dict:
+def parse_action_bounds(defined: dict, sources: dict, is_fast: bool = False) -> dict:
     """Read the live action contract out of the core sources.
 
     Ids/names come from the ``BT_ACT_*`` block (brotato_state.h:199-212), the
@@ -209,11 +211,17 @@ def parse_action_bounds(defined: dict, sources: dict) -> dict:
     ``BT_ACT_MOVE_COUNT``.  Raises ExportError rather than describing a space the
     core does not implement.
     """
-    wanted = ("BT_ACT_MOVE_COUNT", "BT_ACT_BUY0", "BT_ACT_REROLL", "BT_ACT_SKIP",
-              "BT_ACT_RECYCLE0", "BT_ACT_COMBINE0", "BT_ACT_LOCK0", "BT_ACT_BAN0",
-              "BT_ACT_CRATE_TAKE", "BT_ACT_CRATE_RECYCLE",
-              # named by the lock/ban conditionals this exporter emits
-              "BT_SHOP_NONE", "BT_SHOP_ITEM")
+    if defined.get("BT_ACT_NON_COLLIDING"):
+        wanted = ("BT_ACT_MOVE_COUNT", "BT_ACT_BUY0", "BT_ACT_REROLL", "BT_ACT_SKIP",
+                  "BT_ACT_RECYCLE0", "BT_ACT_BAN0", "BT_ACT_LVL0",
+                  "BT_ACT_CRATE_TAKE", "BT_ACT_CRATE_RECYCLE",
+                  "BT_SHOP_NONE", "BT_SHOP_ITEM")
+    else:
+        wanted = ("BT_ACT_MOVE_COUNT", "BT_ACT_BUY0", "BT_ACT_REROLL", "BT_ACT_SKIP",
+                  "BT_ACT_RECYCLE0", "BT_ACT_COMBINE0", "BT_ACT_LOCK0", "BT_ACT_BAN0",
+                  "BT_ACT_CRATE_TAKE", "BT_ACT_CRATE_RECYCLE",
+                  # named by the lock/ban conditionals this exporter emits
+                  "BT_SHOP_NONE", "BT_SHOP_ITEM")
     absent = [name for name in wanted if name not in defined]
     if absent:
         raise ExportError(
@@ -221,12 +229,13 @@ def parse_action_bounds(defined: dict, sources: dict) -> dict:
             "and this export is refused" % ", ".join(absent))
     move = int(defined["BT_ACT_MOVE_COUNT"])
     core = sources.get("brotato_core.h", "")
-    table_x = _count_initializers(core, _MOVE_TABLE, "the movement table")
-    table_y = _count_initializers(core, _MOVE_TABLE_Y, "the movement table")
-    if table_x != table_y or table_x != move:
-        raise ExportError(
-            "BT_MOVE_X has %d entries, BT_MOVE_Y %d, BT_ACT_MOVE_COUNT %d; the "
-            "movement action table is inconsistent" % (table_x, table_y, move))
+    if not is_fast:
+        table_x = _count_initializers(core, _MOVE_TABLE, "the movement table")
+        table_y = _count_initializers(core, _MOVE_TABLE_Y, "the movement table")
+        if table_x != table_y or table_x != move:
+            raise ExportError(
+                "BT_MOVE_X has %d entries, BT_MOVE_Y %d, BT_ACT_MOVE_COUNT %d; the "
+                "movement action table is inconsistent" % (table_x, table_y, move))
     mask_body = _func_body(core, "void bt_action_mask(BT_DEVICE")
     if not mask_body:
         raise ExportError("brotato_core.h does not define bt_action_mask; "
@@ -235,17 +244,57 @@ def parse_action_bounds(defined: dict, sources: dict) -> dict:
     if not legal_body:
         raise ExportError("brotato_core.h does not define bt_action_legal; the "
                           "per-id legality rule cannot be read")
-    for expr, count in (_MASK_DELEGATION,) + _LEGAL_CLAUSES:
-        body = mask_body if expr == _MASK_DELEGATION[0] else legal_body
-        if body.count(expr) != count:
-            raise ExportError(
-                "the action-legality rule no longer names %r (%d occurrences, "
-                "expected %d); the artifact's per-phase legality must be "
-                "re-derived from the new rule"
-                % (expr, body.count(expr), count))
+    if not is_fast:
+        for expr, count in (_MASK_DELEGATION,) + _LEGAL_CLAUSES:
+            body = mask_body if expr == _MASK_DELEGATION[0] else legal_body
+            if body.count(expr) != count:
+                raise ExportError(
+                    "the action-legality rule no longer names %r (%d occurrences, "
+                    "expected %d); the artifact's per-phase legality must be "
+                    "re-derived from the new rule"
+                    % (expr, body.count(expr), count))
     bounds = {name: int(defined[name]) for name in wanted}
+    if "BT_ACT_LOCK0" in defined:
+        bounds["BT_ACT_LOCK0"] = int(defined["BT_ACT_LOCK0"])
     bounds["move_count"] = move
+    if defined.get("BT_ACT_NON_COLLIDING"):
+        bounds["non_colliding"] = 1
     return bounds
+
+
+def build_clean_action_mask(actions: int, bounds: dict, phase_index: int,
+                            crate_index: int) -> dict:
+    move = bounds["move_count"]
+    buy0 = bounds["BT_ACT_BUY0"]
+    reroll = bounds["BT_ACT_REROLL"]
+    ban0 = bounds["BT_ACT_BAN0"]
+    lvl0 = bounds["BT_ACT_LVL0"]
+    take = bounds["BT_ACT_CRATE_TAKE"]
+    crate_recycle = bounds["BT_ACT_CRATE_RECYCLE"]
+    shop_ranges = [[buy0, ban0 + 3]]
+    if "BT_ACT_LOCK0" in bounds and bounds["BT_ACT_LOCK0"] >= crate_recycle + 1:
+        lock0 = bounds["BT_ACT_LOCK0"]
+        shop_ranges.append([lock0, lock0 + 3])
+    return {
+        "mode": "live_ui",
+        "width": actions,
+        "masked_logit": MASKED_LOGIT,
+        "source": "bt_action_legal (ocean/brotato_fast/brotato_fast_core.h) + "
+                  "direct live UI mask in rl_progress.gd",
+        "legal_by_phase": {
+            "0_combat": [[0, move - 1]],
+            "1_shop": shop_ranges,
+            "2_level_up": [[reroll, reroll], [lvl0, lvl0 + 3]],
+            "2_crate": [[take, crate_recycle]],
+        },
+        "conditionals": [],
+        "phase_field_index": phase_index,
+        "selectors": [{
+            "phase": 2,
+            "use": "2_crate",
+            "when_nonzero": {"field": "loadout.crate_open", "index": crate_index},
+        }],
+    }
 
 
 def build_action_mask(actions: int, bounds: dict, phase_index: int,
@@ -397,6 +446,49 @@ def build_action_map(actions: int, slots: int, bounds: dict) -> dict:
     if move > len(_MOVE_NAMES):
         raise ExportError("the movement table has %d entries but only %d "
                           "directions are named" % (move, len(_MOVE_NAMES)))
+    def span(first, last, name):
+        return {"%d" % first if first == last else "%d-%d" % (first, last): name}
+
+    if bounds.get("non_colliding"):
+        buy = bounds["BT_ACT_BUY0"]
+        reroll = bounds["BT_ACT_REROLL"]
+        skip = bounds["BT_ACT_SKIP"]
+        recycle0 = bounds["BT_ACT_RECYCLE0"]
+        ban0 = bounds["BT_ACT_BAN0"]
+        lvl0 = bounds["BT_ACT_LVL0"]
+        take = bounds["BT_ACT_CRATE_TAKE"]
+        crate_recycle = bounds["BT_ACT_CRATE_RECYCLE"]
+        lock0 = bounds.get("BT_ACT_LOCK0")
+        has_lock = (lock0 is not None and lock0 == crate_recycle + 1 and lock0 + 3 == actions - 1)
+        if (buy != move or reroll != buy + 4 or skip != reroll + 1
+                or recycle0 != skip + 1 or ban0 != recycle0 + slots
+                or lvl0 != ban0 + 4 or take != lvl0 + 4
+                or crate_recycle != take + 1
+                or (not has_lock and crate_recycle != actions - 1)):
+            raise ExportError("non-colliding action layout bounds disagree: %r (actions=%d)" % (bounds, actions))
+        combat = {str(i): name for i, name in enumerate(_MOVE_NAMES[:move])}
+        combat.update(span(move, actions - 1, "masked_in_combat"))
+        shop = span(0, move - 1, "masked_in_shop")
+        shop.update(span(buy, buy + 3, "buy_offer"))
+        shop.update(span(reroll, reroll, "reroll"))
+        shop.update(span(skip, skip, "skip"))
+        shop.update(span(recycle0, ban0 - 1, "combine_or_recycle_weapon_slot"))
+        shop.update(span(ban0, lvl0 - 1, "ban_offer"))
+        if has_lock:
+            shop.update(span(lvl0, crate_recycle, "masked_in_shop"))
+            shop.update(span(lock0, lock0 + 3, "lock_offer"))
+        else:
+            shop.update(span(lvl0, actions - 1, "masked_in_shop"))
+        level_up = span(0, reroll - 1, "masked_in_level_up")
+        level_up.update(span(reroll, reroll, "reroll_offers"))
+        level_up.update(span(reroll + 1, lvl0 - 1, "masked_in_level_up"))
+        level_up.update(span(lvl0, take - 1, "choose_offer"))
+        level_up.update(span(take, take, "take_crate_item"))
+        level_up.update(span(crate_recycle, crate_recycle, "recycle_crate_item"))
+        if has_lock:
+            level_up.update(span(lock0, actions - 1, "masked_in_level_up"))
+        return {"head0": {"combat": combat, "shop": shop, "level_up": level_up}}
+
     buy, reroll = bounds["BT_ACT_BUY0"], bounds["BT_ACT_REROLL"]
     skip = bounds["BT_ACT_SKIP"]
     recycle0, combine0 = bounds["BT_ACT_RECYCLE0"], bounds["BT_ACT_COMBINE0"]
@@ -421,9 +513,6 @@ def build_action_map(actions: int, slots: int, bounds: dict) -> dict:
             "the core's last action id is %d (BT_ACT_CRATE_RECYCLE, "
             "brotato_state.h) but BT_ACTIONS is %d; the action space and the "
             "decode disagree" % (crate_recycle, actions))
-
-    def span(first, last, name):
-        return {"%d" % first if first == last else "%d-%d" % (first, last): name}
 
     combat = {str(i): name for i, name in enumerate(_MOVE_NAMES[:move])}
     combat.update(span(move, actions - 1, "masked_in_combat"))
@@ -478,7 +567,7 @@ def _parse_defines(text: str) -> dict:
         if not m:
             continue
         name, expr = m.group(1), m.group(2).strip()
-        if not name.startswith("BT_"):
+        if not (name.startswith("BT_") or name.startswith("BTF_")):
             continue
         expr = _NUM_F.sub("", expr)
         if not expr or not _NUM_OR_EXPR.match(expr):
@@ -509,7 +598,7 @@ class CoreSchema:
         self.missing = missing
 
 
-def read_core_schema(core_dir=None) -> CoreSchema:
+def read_core_schema(core_dir=None, legacy_obs_size=None) -> CoreSchema:
     """Read the live observation schema from the core headers.
 
     Raises ExportError (never falls back to stale numbers) when a required
@@ -521,21 +610,284 @@ def read_core_schema(core_dir=None) -> CoreSchema:
     revision: dict = {}
     sources: dict = {}
     missing = []
-    for header in CORE_HEADERS:
-        path = core_dir / header
-        if not path.is_file():
-            missing.append(header)
-            revision[header] = None
-            continue
-        raw = path.read_bytes()
-        revision[header] = hashlib.sha256(raw).hexdigest()
-        text = raw.decode("utf-8", "replace")
-        sources[header] = text
-        defined.update(_parse_defines(text))
+    is_fast = (core_dir / "brotato_fast_state.h").is_file()
+    if is_fast:
+        fast_files = [
+            ("brotato.h", core_dir / "brotato_fast.h"),
+            ("brotato_core.h", core_dir / "brotato_fast_core.h"),
+            ("brotato_state.h", core_dir / "brotato_fast_state.h"),
+            ("brotato_weapons.h", DEFAULT_CORE_DIR / "brotato_weapons.h"),
+            ("brotato_characters.h", DEFAULT_CORE_DIR / "brotato_characters.h"),
+        ]
+        for key, path in fast_files:
+            if not path.is_file():
+                missing.append(str(path))
+                revision[key] = None
+                continue
+            raw = path.read_bytes()
+            revision[key] = hashlib.sha256(raw).hexdigest()
+            text = raw.decode("utf-8", "replace")
+            sources[key] = text
+            defined.update(_parse_defines(text))
+    else:
+        for header in CORE_HEADERS:
+            path = core_dir / header
+            if not path.is_file():
+                missing.append(header)
+                revision[header] = None
+                continue
+            raw = path.read_bytes()
+            revision[header] = hashlib.sha256(raw).hexdigest()
+            text = raw.decode("utf-8", "replace")
+            sources[header] = text
+            defined.update(_parse_defines(text))
     if missing:
         raise ExportError(
             "core headers not found under %s: %s (pass --core-dir)"
             % (core_dir, ", ".join(missing)))
+
+    if is_fast and "BT_OBS_V44" in defined and legacy_obs_size == 192:
+        # Backward-compatible export of v43 clean_v18 192-float checkpoints
+        # against the live ocean/brotato_fast tree (e.g. demon_endless_v43).
+        aw = defined["BT_ARENA_W"]
+        ah = defined["BT_ARENA_H"]
+        slots = int(defined["BT_SLOTS"])
+        fields = [
+            "player.hp_frac", "player.max_hp_log",
+            "player.px/%s" % _fmt_num(aw), "player.py/%s" % _fmt_num(ah),
+            "phase*0.5", "player.materials_log", "demon.proj_hp_gain_log",
+            "player.level/20", "player.xp_frac", "wave/50",
+            "endless_factor_log", "wave.time_left_frac",
+            "player.iframe_frac", "player.tardigrade_charges",
+            "shop.ban_tokens/8", "interwave.reroll_cost_frac",
+            "stat.regen/30", "stat.armor/20", "stat.speed_pct",
+            "stat.dodge_frac", "stat.percent_damage", "stat.melee_damage",
+            "stat.ranged_damage", "stat.elemental_damage", "stat.crit_chance",
+            "stat.luck", "stat.harvesting", "stat.attack_speed",
+            "stat.engineering", "stat.lifesteal", "stat.range", "stat.pierce",
+            "loadout.expl_dmg", "loadout.pickup_range", "loadout.wpn_count/6",
+            "loadout.crate_open",
+        ]
+        for w in range(slots):
+            fields += ["weapon%d.role" % w, "weapon%d.tier" % w,
+                       "weapon%d.cd_or_combine" % w]
+        for i in range(4):
+            fields += ["offer%d.cost_or_tier" % i, "offer%d.survives" % i,
+                       "offer%d.net_hp_delta" % i, "offer%d.off_synergy" % i,
+                       "offer%d.def_synergy" % i, "offer%d.guide_or_stat" % i,
+                       "offer%d.is_wpn_or_recycle" % i]
+        fields += [
+            "arena.live_enemies", "arena.boss_alive",
+            "arena.nearest_mat_dx", "arena.nearest_mat_dy",
+            "arena.floor_gold_total",
+            "arena.nearest_cons_dx", "arena.nearest_cons_dy",
+            "arena.nearest_enemy_dx", "arena.nearest_enemy_dy",
+            "arena.nearest_enemy_closing_spd",
+        ]
+        for ch in range(4):
+            for cell in range(25):
+                fields += ["grid.ch%d.%d" % (ch, cell)]
+        assert len(fields) == 192
+        action_bounds = parse_action_bounds(defined, sources, is_fast=True)
+        build_action_map(int(defined["BT_ACTIONS"]), slots, action_bounds)
+        constants = {
+            "arena_w": aw, "arena_h": ah,
+            "max_enemies": int(defined["BT_MAX"]),
+            "slots": slots, "waves": int(defined["BT_WAVES"]),
+            "max_projectiles": int(defined["BT_MAX_PROJ"]),
+            "max_consumables": int(defined["BT_MAX_CONS"]),
+            "obs_size_pinned": 192,
+            "actions": int(defined["BT_ACTIONS"]),
+            "weapons": int(defined["BT_NWEAPONS"]),
+            "characters": int(defined["BT_NCHARACTERS"]),
+            "phase_field_index": fields.index("phase*0.5"),
+            "crate_field_index": fields.index("loadout.crate_open"),
+            "action_bounds": action_bounds,
+            "is_fast_core": True,
+            "is_clean_v18": True,
+            "default_combat_frame_skip": 1,
+        }
+        return CoreSchema(192, constants, fields, revision, [])
+
+    if is_fast and "BT_OBS_V44" in defined:
+        required = ("BT_ARENA_W", "BT_ARENA_H", "BT_MAX", "BT_SLOTS", "BT_WAVES",
+                    "BT_MAX_PROJ", "BT_MAX_CONS", "BT_ACTIONS", "BT_OBS_SIZE",
+                    "BT_NWEAPONS", "BT_NCHARACTERS", "BT_OBS_SIZE_PINNED")
+        absent = [name for name in required if name not in defined]
+        if absent:
+            raise ExportError(
+                "core headers under %s do not define %s; refusing to emit a "
+                "possibly stale observation schema" % (core_dir, ", ".join(absent)))
+        pinned = int(defined["BT_OBS_SIZE_PINNED"])
+        obs_size = int(defined["BT_OBS_SIZE"])
+        if pinned != obs_size or obs_size != 448:
+            raise ExportError(
+                "brotato_fast_state.h declares BT_OBS_SIZE_PINNED=%d BT_OBS_SIZE=%d "
+                "(expected 448 for BT_OBS_V44)" % (pinned, obs_size))
+        aw = defined["BT_ARENA_W"]
+        ah = defined["BT_ARENA_H"]
+        slots = int(defined["BT_SLOTS"])
+        fields = [
+            "player.hp_or_perm_frac", "player.max_hp_log", "player.perm_hp_log",
+            "player.danger_1hp", "player.px/%s" % _fmt_num(aw), "player.py/%s" % _fmt_num(ah),
+            "phase.combat", "phase.shop", "phase.level_up", "phase.crate",
+            "player.materials_log", "demon.proj_hp_gain_log",
+            "player.level_log", "player.xp_frac", "wave.log", "wave.lin",
+            "endless_factor_log", "wave.time_left_frac",
+            "player.iframe_frac", "player.tardigrade_lin",
+            "stat.regen", "stat.armor", "stat.speed", "stat.dodge",
+            "stat.percent_damage", "stat.melee_damage", "stat.ranged_damage",
+            "stat.elemental_damage", "stat.crit_chance", "stat.luck",
+            "stat.harvesting", "stat.attack_speed", "stat.engineering",
+            "stat.lifesteal", "stat.range", "stat.curse", "stat.pierce",
+            "loadout.expl_dmg", "loadout.pickup_range", "player.tardigrade_log",
+            "shop.ban_tokens/8", "interwave.reroll_cost_tanh", "shop.has_free_reroll",
+            "loadout.wpn_count/6", "shop.steps/28", "arena.wall_dist_x", "arena.wall_dist_y",
+            "demon.pivot_ready",
+        ]
+        for g in range(32):
+            fields.append("guide_item.%d" % g)
+        fields += ["set.ethereal", "set.support", "set.heavy", "set.gun_or_precise"]
+        fields += [
+            "arena.live_enemies", "arena.boss_or_elite", "arena.live_proj",
+            "arena.floor_gold_log", "arena.nearest_mat_dx", "arena.nearest_mat_dy",
+            "arena.nearest_cons_dx", "arena.nearest_cons_dy",
+            "arena.nearest_en_dx", "arena.nearest_en_dy",
+            "arena.nearest_pr_dx", "arena.nearest_pr_dy",
+        ]
+        for ch in range(4):
+            for band in range(3):
+                for oct_i in range(8):
+                    fields.append("radar.ch%d.b%d.o%d" % (ch, band, oct_i))
+        for w in range(slots):
+            fields += ["weapon%d.id_code" % w, "weapon%d.tier" % w,
+                       "weapon%d.cd_or_combine" % w, "weapon%d.is_cursed" % w,
+                       "weapon%d.can_act" % w, "weapon%d.is_pivot" % w]
+        for i in range(4):
+            fields += ["offer%d.kind" % i, "offer%d.id_code" % i,
+                       "offer%d.cost_or_rec_or_tier" % i, "offer%d.is_buyable" % i,
+                       "offer%d.is_locked" % i, "offer%d.is_cursed" % i,
+                       "offer%d.owned_or_dup_or_val" % i, "offer%d.tier_norm" % i]
+        for e in range(12):
+            fields += ["enemy%d.present" % e, "enemy%d.dx" % e, "enemy%d.dy" % e,
+                       "enemy%d.vx" % e, "enemy%d.vy" % e, "enemy%d.lethal" % e,
+                       "enemy%d.role" % e, "enemy%d.tcd" % e]
+        for p in range(12):
+            fields += ["proj%d.present" % p, "proj%d.dx" % p, "proj%d.dy" % p,
+                       "proj%d.vx" % p, "proj%d.vy" % p, "proj%d.urg" % p]
+        for k in range(5):
+            fields += ["pickup%d.present" % k, "pickup%d.dx" % k,
+                       "pickup%d.dy" % k, "pickup%d.kind" % k]
+        if len(fields) != obs_size:
+            raise ExportError(
+                "v44 field layout is %d entries but BT_OBS_SIZE=%d"
+                % (len(fields), obs_size))
+        action_bounds = parse_action_bounds(defined, sources, is_fast=True)
+        build_action_map(int(defined["BT_ACTIONS"]), slots, action_bounds)
+        constants = {
+            "arena_w": aw, "arena_h": ah,
+            "max_enemies": int(defined["BT_MAX"]),
+            "slots": slots, "waves": int(defined["BT_WAVES"]),
+            "max_projectiles": int(defined["BT_MAX_PROJ"]),
+            "max_consumables": int(defined["BT_MAX_CONS"]),
+            "obs_size_pinned": pinned,
+            "actions": int(defined["BT_ACTIONS"]),
+            "num_atns": 6,
+            "act_sizes": [18, 4, 4, 4, 4, 6],
+            "weapons": int(defined["BT_NWEAPONS"]),
+            "characters": int(defined["BT_NCHARACTERS"]),
+            "phase_field_index": 6,
+            "crate_field_index": 9,
+            "action_bounds": action_bounds,
+            "is_fast_core": True,
+            "is_fast_v44": True,
+            "is_fast_v45": "BT_OBS_V45" in defined,
+            "is_fast_v46": "BT_OBS_V46" in defined,
+            "is_fast_v47": "BT_OBS_V47" in defined,
+            "default_combat_frame_skip": 2,
+        }
+        return CoreSchema(obs_size, constants, fields, revision, [])
+
+    if is_fast and "BT_OBS_CLEAN_V18" in defined:
+        required = ("BT_ARENA_W", "BT_ARENA_H", "BT_MAX", "BT_SLOTS", "BT_WAVES",
+                    "BT_MAX_PROJ", "BT_MAX_CONS", "BT_ACTIONS", "BT_OBS_SIZE",
+                    "BT_NWEAPONS", "BT_NCHARACTERS", "BT_OBS_GRID_N",
+                    "BT_OBS_GRID_CH", "BT_OBS_SIZE_PINNED")
+        absent = [name for name in required if name not in defined]
+        if absent:
+            raise ExportError(
+                "core headers under %s do not define %s; refusing to emit a "
+                "possibly stale observation schema" % (core_dir, ", ".join(absent)))
+        pinned = int(defined["BT_OBS_SIZE_PINNED"])
+        obs_size = int(defined["BT_OBS_SIZE"])
+        if pinned != obs_size:
+            raise ExportError(
+                "brotato_fast_state.h declares BT_OBS_SIZE_PINNED %d but "
+                "BT_OBS_SIZE evaluates to %d" % (pinned, obs_size))
+        aw = defined["BT_ARENA_W"]
+        ah = defined["BT_ARENA_H"]
+        slots = int(defined["BT_SLOTS"])
+        fields = [
+            "player.hp_frac", "player.max_hp_log",
+            "player.px/%s" % _fmt_num(aw), "player.py/%s" % _fmt_num(ah),
+            "phase*0.5", "player.materials_log", "demon.proj_hp_gain_log",
+            "player.level/20", "player.xp_frac", "wave/50",
+            "endless_factor_log", "wave.time_left_frac",
+            "player.iframe_frac", "player.tardigrade_charges",
+            "shop.ban_tokens/8", "interwave.reroll_cost_frac",
+            "stat.regen/30", "stat.armor/20", "stat.speed_pct",
+            "stat.dodge_frac", "stat.percent_damage", "stat.melee_damage",
+            "stat.ranged_damage", "stat.elemental_damage", "stat.crit_chance",
+            "stat.luck", "stat.harvesting", "stat.attack_speed",
+            "stat.engineering", "stat.lifesteal", "stat.range", "stat.pierce",
+            "loadout.expl_dmg", "loadout.pickup_range", "loadout.wpn_count/6",
+            "loadout.crate_open",
+        ]
+        for w in range(slots):
+            fields += ["weapon%d.role" % w, "weapon%d.tier" % w,
+                       "weapon%d.cd_or_combine" % w]
+        for i in range(4):
+            fields += ["offer%d.cost_or_tier" % i, "offer%d.survives" % i,
+                       "offer%d.net_hp_delta" % i, "offer%d.off_synergy" % i,
+                       "offer%d.def_synergy" % i, "offer%d.guide_or_stat" % i,
+                       "offer%d.is_wpn_or_recycle" % i]
+        fields += [
+            "arena.live_enemies", "arena.boss_alive",
+            "arena.nearest_mat_dx", "arena.nearest_mat_dy",
+            "arena.floor_gold_total",
+            "arena.nearest_cons_dx", "arena.nearest_cons_dy",
+            "arena.nearest_enemy_dx", "arena.nearest_enemy_dy",
+            "arena.nearest_enemy_closing_spd",
+        ]
+        grid_n = int(defined["BT_OBS_GRID_N"])
+        grid_ch = int(defined["BT_OBS_GRID_CH"])
+        for ch in range(grid_ch):
+            for cell in range(grid_n * grid_n):
+                fields += ["grid.ch%d.%d" % (ch, cell)]
+        if len(fields) != obs_size:
+            raise ExportError(
+                "clean v18 field layout is %d entries but BT_OBS_SIZE=%d"
+                % (len(fields), obs_size))
+        action_bounds = parse_action_bounds(defined, sources, is_fast=True)
+        build_action_map(int(defined["BT_ACTIONS"]), slots, action_bounds)
+        constants = {
+            "arena_w": aw, "arena_h": ah,
+            "max_enemies": int(defined["BT_MAX"]),
+            "slots": slots, "waves": int(defined["BT_WAVES"]),
+            "max_projectiles": int(defined["BT_MAX_PROJ"]),
+            "max_consumables": int(defined["BT_MAX_CONS"]),
+            "obs_size_pinned": pinned,
+            "actions": int(defined["BT_ACTIONS"]),
+            "weapons": int(defined["BT_NWEAPONS"]),
+            "characters": int(defined["BT_NCHARACTERS"]),
+            "phase_field_index": fields.index("phase*0.5"),
+            "crate_field_index": fields.index("loadout.crate_open"),
+            "action_bounds": action_bounds,
+            "is_fast_core": True,
+            "is_clean_v18": True,
+            "default_combat_frame_skip": 4,
+        }
+        return CoreSchema(obs_size, constants, fields, revision, [])
 
     required = ("BT_ARENA_W", "BT_ARENA_H", "BT_MAX", "BT_SLOTS", "BT_WAVES",
                 "BT_MAX_PROJ", "BT_MAX_CONS", "BT_ACTIONS", "BT_OBS_SIZE",
@@ -651,13 +1003,59 @@ def read_core_schema(core_dir=None) -> CoreSchema:
     for i in range(t_lvloff):
         fields += ["level_up%d.offer_present" % i]
 
+    if is_fast and "BT_OBS_FAST_EXT" in defined:
+        for i in range(4):
+            fields += ["demon_shop%d.hp_cost_frac" % i,
+                       "demon_shop%d.survives_buy" % i,
+                       "demon_shop%d.is_guide_item" % i,
+                       "demon_shop%d.is_pivot_weapon" % i,
+                       "demon_shop%d.net_hp_delta" % i,
+                       "demon_shop%d.off_synergy" % i,
+                       "demon_shop%d.def_synergy" % i]
+        fields += ["demon_econ.projected_hp_gain",
+                   "demon_econ.nearest_mat_dx",
+                   "demon_econ.nearest_mat_dy",
+                   "demon_econ.floor_gold_total"]
+        fields += ["build.speed_pct",
+                   "build.dodge_frac",
+                   "build.percent_damage",
+                   "build.melee_damage",
+                   "build.ranged_damage",
+                   "build.crit_chance",
+                   "build.attack_speed",
+                   "build.engineering",
+                   "build.lifesteal",
+                   "build.range",
+                   "build.pierce",
+                   "build.explosion_damage",
+                   "build.pickup_range",
+                   "build.crate_synergy",
+                   "build.tardigrade_charges"]
+        for k in range(4):
+            fields += ["threats.enemy%d_vx" % k,
+                       "threats.enemy%d_vy" % k]
+        fields += ["threats.boss_alive",
+                   "threats.iframe_frac"]
+        for oct_i in range(8):
+            fields += ["radar%d.enemies" % oct_i,
+                       "radar%d.gold" % oct_i,
+                       "radar%d.trees_cons" % oct_i]
+        grid_n = int(defined.get("BT_OBS_GRID_N", 5))
+        grid_ch = int(defined.get("BT_OBS_GRID_CH", 4))
+        for ch in range(grid_ch):
+            for cell in range(grid_n * grid_n):
+                fields += ["grid.ch%d.%d" % (ch, cell)]
+        obs_pad = int(defined.get("BT_OBS_PAD", 0))
+        for p in range(obs_pad):
+            fields += ["fast_pad.%d" % p]
+
     if len(fields) != obs_size:
         raise ExportError(
             "core field layout is %d entries but the headers declare "
             "BT_OBS_SIZE=%d; the schema mapping is out of date"
             % (len(fields), obs_size))
 
-    action_bounds = parse_action_bounds(defined, sources)
+    action_bounds = parse_action_bounds(defined, sources, is_fast=is_fast)
     build_action_map(int(defined["BT_ACTIONS"]), slots, action_bounds)
     phase_index = fields.index("phase")
     crate_index = fields.index("crate.offer_kind")
@@ -715,6 +1113,8 @@ def read_core_schema(core_dir=None) -> CoreSchema:
         "gold_field": gold_field,
         "lvl_reroll_price_field": lvl_reroll_price_field,
         "action_bounds": action_bounds,
+        "is_fast_core": is_fast,
+        "default_combat_frame_skip": 4 if is_fast else 1,
     }
     return CoreSchema(obs_size, constants, fields, revision, [])
 
@@ -723,9 +1123,89 @@ def read_core_schema(core_dir=None) -> CoreSchema:
 # Checkpoint layout
 # ---------------------------------------------------------------------------
 
+def build_layout_v44(hidden: int, layers: int):
+    """Parameter descriptors for brotato_fast v44 entity encoder + pointer decoder + MinGRU."""
+    if hidden % 8 != 0:
+        raise ExportError("brotato_fast v44 requires --hidden divisible by 8 (got %d)" % hidden)
+    dims = [
+        ("encoder.global_w", [hidden, 192]),
+        ("encoder.item_emb", [248, 8]),
+        ("encoder.en_l1", [16, 8]),
+        ("encoder.en_l2", [hidden, 16]),
+        ("encoder.pr_l1", [16, 8]),
+        ("encoder.pr_l2", [hidden, 16]),
+        ("encoder.pk_l1", [16, 8]),
+        ("encoder.pk_l2", [hidden, 16]),
+        ("encoder.wpn_l1", [16, 32]),
+        ("encoder.wpn_l2", [hidden, 16]),
+        ("encoder.off_l1", [16, 48]),
+        ("encoder.off_l2", [hidden, 16]),
+        ("decoder.lin_w", [24, hidden]),
+        ("decoder.q_w", [80, hidden]),
+        ("decoder.off_kw", [16, 16]),
+        ("decoder.wpn_kw", [16, 16]),
+        ("decoder.ltau", [8]),
+    ]
+    for i in range(layers):
+        dims.append(("mingru.%d.weight" % i, [3 * hidden, hidden]))
+    out = []
+    for name, shape in dims:
+        numel = 1
+        for d in shape:
+            numel *= d
+        out.append((name, shape, numel))
+    return out
+
+
+def build_layout_v46(hidden: int, layers: int):
+    """Parameter descriptors for brotato_fast v46 D=32 DeepSets + RMSNorm + decoupled critic + MinGRU."""
+    if hidden % 8 != 0:
+        raise ExportError("brotato_fast v46 requires --hidden divisible by 8 (got %d)" % hidden)
+    dims = [
+        ("encoder.global_w", [hidden, 192]),
+        ("encoder.item_emb", [248, 8]),
+        ("encoder.en_l1", [32, 8]),
+        ("encoder.en_b1", [32]),
+        ("encoder.pr_l1", [32, 8]),
+        ("encoder.pr_b1", [32]),
+        ("encoder.pk_l1", [32, 8]),
+        ("encoder.pk_b1", [32]),
+        ("encoder.wpn_l1", [32, 32]),
+        ("encoder.wpn_b1", [32]),
+        ("encoder.off_l1", [32, 48]),
+        ("encoder.off_b1", [32]),
+        ("encoder.pool_w", [hidden, 320]),
+        ("encoder.enc_bias", [hidden]),
+        ("encoder.enc_rms_w", [hidden]),
+        ("decoder.verb_w", [24, hidden]),
+        ("decoder.verb_b", [24]),
+        ("decoder.q_w", [160, hidden]),
+        ("decoder.off_kw", [32, 32]),
+        ("decoder.wpn_kw", [32, 32]),
+        ("decoder.ltau", [8]),
+        ("decoder.val_w1", [128, hidden]),
+        ("decoder.val_b1", [128]),
+        ("decoder.val_w2", [128]),
+        ("decoder.val_b2", [8]),
+    ]
+    for i in range(layers):
+        dims.append(("mingru.%d.weight" % i, [3 * hidden, hidden]))
+    out = []
+    for name, shape in dims:
+        numel = 1
+        for d in shape:
+            numel *= d
+        out.append((name, shape, numel))
+    return out
+
+
 def build_layout(obs_size: int, hidden: int, layers: int, actions: int,
-                 continuous: bool):
+                 continuous: bool, is_v44: bool = False, is_v46: bool = False):
     """Parameter descriptors in exact registration order (name, shape, numel)."""
+    if is_v46:
+        return build_layout_v46(hidden, layers)
+    if is_v44:
+        return build_layout_v44(hidden, layers)
     dims = [("encoder.weight", [hidden, obs_size]),
             ("decoder.weight", [actions + 1, hidden])]
     if continuous:
@@ -875,7 +1355,8 @@ def encode_tensor(values) -> str:
 
 def build_artifact(checkpoint_path, tensors, obs_size, hidden, layers, actions,
                    continuous, core: CoreSchema, checkpoint_obs_size=None,
-                   train_revision=None):
+                   train_revision=None, combat_frame_skip: int = 1,
+                   arch_override=None, is_v46_layout: bool = False):
     if checkpoint_obs_size is None:
         checkpoint_obs_size = obs_size
     if actions != core.constants["actions"]:
@@ -897,26 +1378,41 @@ def build_artifact(checkpoint_path, tensors, obs_size, hidden, layers, actions,
     with open(checkpoint_path, "rb") as handle:
         digest = hashlib.sha256(handle.read()).hexdigest()
 
+    is_v44 = bool(core.constants.get("is_fast_v44", False))
+    layout_dict = {
+        "obs_size": obs_size,
+        "hidden": hidden,
+        "layers": layers,
+        "actions": actions,
+        "continuous": bool(continuous),
+        "num_heads": 6 if is_v44 else 1,
+        "head_sizes": [18, 4, 4, 4, 4, 6] if is_v44 else [actions],
+        # Per-action legality mask the env supplies (width = action count,
+        # 1 = legal).  Masked-off logits become `masked_logit` before the
+        # argmax in game, exactly as the trainer does before its softmax
+        # (src/algo.cu:1364-1371).
+        "mask_size": actions,
+        "masked_logit": MASKED_LOGIT,
+        "combat_frame_skip": int(combat_frame_skip),
+    }
+    if is_v44:
+        if arch_override is not None:
+            layout_dict["arch"] = arch_override
+        elif is_v46_layout or core.constants.get("is_fast_v46", False):
+            layout_dict["arch"] = "brotato_fast_v46"
+        elif core.constants.get("is_fast_v45", False):
+            layout_dict["arch"] = "brotato_fast_v45"
+        else:
+            layout_dict["arch"] = "brotato_fast_v44"
+        layout_dict["num_atns"] = 6
+        layout_dict["act_sizes"] = [18, 4, 4, 4, 4, 6]
+
     artifact = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
         "alignment_floats": ALIGNMENT_FLOATS,
         "weight_order": [name for name, _, _ in tensors],
-        "layout": {
-            "obs_size": obs_size,
-            "hidden": hidden,
-            "layers": layers,
-            "actions": actions,
-            "continuous": bool(continuous),
-            "num_heads": 1,
-            "head_sizes": [actions],
-            # Per-action legality mask the env supplies (width = action count,
-            # 1 = legal).  Masked-off logits become `masked_logit` before the
-            # argmax in game, exactly as the trainer does before its softmax
-            # (src/algo.cu:1364-1371).
-            "mask_size": actions,
-            "masked_logit": MASKED_LOGIT,
-        },
+        "layout": layout_dict,
         "observation_schema": {
             "core_obs_size": core.obs_size,
             "obs_size": obs_size,
@@ -926,28 +1422,34 @@ def build_artifact(checkpoint_path, tensors, obs_size, hidden, layers, actions,
             "revision": core.revision,
         },
         "action_map": action_map,
-        "action_mask": build_action_mask(
-            actions, core.constants["action_bounds"],
-            core.constants["phase_field_index"],
-            core.constants["crate_field_index"],
-            core.constants["shop_offer_kind_field"],
-            core.constants["shop_offer_kind_stride"],
-            core.constants["shop_buyable_field"],
-            core.constants["shop_buyable_stride"],
-            core.constants["reroll_available_field"],
-            core.constants["weapon_id_field"],
-            core.constants["weapon_id_stride"],
-            core.constants["ban_field"],
-            core.constants["level_up_present_field"],
-            core.constants["gold_field"],
-            core.constants["lvl_reroll_price_field"]),
+        "action_mask": (
+            build_clean_action_mask(
+                actions, core.constants["action_bounds"],
+                core.constants["phase_field_index"],
+                core.constants["crate_field_index"])
+            if (core.constants.get("is_clean_v18") or is_v44) else
+            build_action_mask(
+                actions, core.constants["action_bounds"],
+                core.constants["phase_field_index"],
+                core.constants["crate_field_index"],
+                core.constants["shop_offer_kind_field"],
+                core.constants["shop_offer_kind_stride"],
+                core.constants["shop_buyable_field"],
+                core.constants["shop_buyable_stride"],
+                core.constants["reroll_available_field"],
+                core.constants["weapon_id_field"],
+                core.constants["weapon_id_stride"],
+                core.constants["ban_field"],
+                core.constants["level_up_present_field"],
+                core.constants["gold_field"],
+                core.constants["lvl_reroll_price_field"])),
         "tensors": encoded,
         "source_checkpoint": {
             "path": os.path.basename(checkpoint_path),
             "size_bytes": os.path.getsize(checkpoint_path),
             "floats": trainer_checkpoint_floats(
                 build_layout(checkpoint_obs_size, hidden, layers, actions,
-                             continuous)),
+                             continuous, is_v44=is_v44, is_v46=is_v46_layout)),
             "obs_size": checkpoint_obs_size,
             "sha256": digest,
             "train_time_revision": train_revision,
@@ -1012,10 +1514,33 @@ def build_artifact(checkpoint_path, tensors, obs_size, hidden, layers, actions,
 def export(checkpoint_path: str, output_path: str, obs_size, hidden: int,
            layers: int, actions: int, continuous: bool = False,
            overwrite: bool = True,
-           core_dir=None, train_revision=None) -> dict:
-    core = read_core_schema(core_dir)
+           core_dir=None, train_revision=None,
+           combat_frame_skip=None, fast_v44: bool = False,
+           fast_v45: bool = False, fast_v46: bool = False,
+           fast_v47: bool = False) -> dict:
+    if (fast_v44 or fast_v45 or fast_v46 or fast_v47) and core_dir is None:
+        core_dir = DEFAULT_CORE_DIR.parent / "brotato_fast"
+    core = read_core_schema(core_dir, legacy_obs_size=obs_size)
+    is_v44 = bool(core.constants.get("is_fast_v44", False))
+    is_v45 = bool(core.constants.get("is_fast_v45", False))
+    is_v46 = bool(core.constants.get("is_fast_v46", False))
+    is_v47 = bool(core.constants.get("is_fast_v47", False))
+    if fast_v44 and not is_v44:
+        raise ExportError("--fast-v44 requested but core headers under %s lack BT_OBS_V44" % core_dir)
+    if fast_v45 and not is_v45:
+        raise ExportError("--fast-v45 requested but core headers under %s lack BT_OBS_V45" % core_dir)
+    if fast_v46 and not is_v46:
+        raise ExportError("--fast-v46 requested but core headers under %s lack BT_OBS_V46" % core_dir)
+    if fast_v47 and not is_v47:
+        raise ExportError("--fast-v47 requested but core headers under %s lack BT_OBS_V47" % core_dir)
+    use_v46_layout = bool(fast_v46 or fast_v47) or ((is_v46 or is_v47) and not fast_v44 and not fast_v45)
+    arch_override = ("brotato_fast_v46" if (fast_v46 or fast_v47)
+                     else ("brotato_fast_v45" if fast_v45
+                           else ("brotato_fast_v44" if fast_v44 else None)))
     if obs_size is None:
         obs_size = core.obs_size
+    if combat_frame_skip is None:
+        combat_frame_skip = int(core.constants.get("default_combat_frame_skip", 1))
     _validate_dims(obs_size, hidden, layers, actions, continuous)
 
     # Clean cutover: the artifact's observation width must BE the live core
@@ -1027,13 +1552,17 @@ def export(checkpoint_path: str, output_path: str, obs_size, hidden: int,
             "the live width (there is no padding or migration)"
             % (obs_size, core.obs_size))
 
-    layout = build_layout(obs_size, hidden, layers, actions, continuous)
+    layout = build_layout(obs_size, hidden, layers, actions, continuous,
+                          is_v44=is_v44, is_v46=use_v46_layout)
     tensors = read_checkpoint(checkpoint_path, layout)
     check_finite(tensors)
     artifact = build_artifact(checkpoint_path, tensors, obs_size, hidden,
                               layers, actions, continuous, core,
                               checkpoint_obs_size=obs_size,
-                              train_revision=train_revision)
+                              train_revision=train_revision,
+                              combat_frame_skip=combat_frame_skip,
+                              arch_override=arch_override,
+                              is_v46_layout=use_v46_layout)
     if not overwrite and os.path.exists(output_path):
         raise ExportError("output already exists: %s" % output_path)
     tmp = output_path + ".tmp"
@@ -1057,8 +1586,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hidden", type=int, required=True)
     parser.add_argument("--layers", type=int, required=True,
                         help="MinGRU layer count")
-    parser.add_argument("--actions", type=int, required=True,
-                        help="total discrete action count (decoder logits)")
+    parser.add_argument("--actions", type=int, default=None,
+                        help="total discrete action count (decoder logits; default 35 with --fast-v44)")
+    parser.add_argument("--fast-v44", action="store_true",
+                        help="export a brotato_fast v44 entity-encoder + pointer-decoder checkpoint "
+                             "(stamps arch=brotato_fast_v44; defaults: obs-size=448, actions=35, skip=2)")
+    parser.add_argument("--fast-v45", action="store_true",
+                        help="export a brotato_fast v45 checkpoint "
+                             "(stamps arch=brotato_fast_v45; split 6+6 proj obs, slash angle/timer, "
+                             "interwave threat/mirror/one_hp; defaults: obs-size=448, actions=35, skip=2)")
+    parser.add_argument("--fast-v46", action="store_true",
+                        help="export a brotato_fast v46 checkpoint "
+                             "(stamps arch=brotato_fast_v46; D=32 DeepSets [Max||ScaledSum] + RMSNorm + "
+                             "decoupled 2-layer critic; defaults: obs-size=448, actions=35, skip=2)")
+    parser.add_argument("--fast-v47", action="store_true",
+                        help="export a brotato_fast v47 Sim2Real checkpoint "
+                             "(same v46 D=32 DeepSets + decoupled critic layout, stamps arch=brotato_fast_v46)")
     parser.add_argument("--continuous", action="store_true",
                         help="decoder registers a logstd row (trainer: actions == 1)")
     parser.add_argument("--core-dir", default=None,
@@ -1068,18 +1611,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-revision", default=None,
                         help="optional revision label (e.g. core header hashes) "
                              "recorded as the training-time revision of the weights")
+    parser.add_argument("--combat-frame-skip", type=int, default=None,
+                        help="combat action repeat K stamped in layout (default: 4 "
+                             "for brotato_fast, 1 for parity brotato)")
     parser.add_argument("--no-overwrite", action="store_true")
     return parser
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    fast_flags = (int(bool(args.fast_v44)) + int(bool(args.fast_v45))
+                  + int(bool(args.fast_v46)) + int(bool(args.fast_v47)))
+    if fast_flags > 1:
+        print("export_policy: pass at most one of --fast-v44, --fast-v45, --fast-v46, and --fast-v47", file=sys.stderr)
+        return 2
+    is_fast_entity = fast_flags > 0
+    actions = args.actions if args.actions is not None else (35 if is_fast_entity else None)
+    if actions is None:
+        print("export_policy: --actions is required (unless --fast-v44/--fast-v45/--fast-v46/--fast-v47 is given)", file=sys.stderr)
+        return 2
     try:
         artifact = export(args.checkpoint, args.output, args.obs_size,
-                          args.hidden, args.layers, args.actions,
+                          args.hidden, args.layers, actions,
                           args.continuous, overwrite=not args.no_overwrite,
                           core_dir=args.core_dir,
-                          train_revision=args.train_revision)
+                          train_revision=args.train_revision,
+                          combat_frame_skip=args.combat_frame_skip,
+                          fast_v44=args.fast_v44,
+                          fast_v45=args.fast_v45,
+                          fast_v46=args.fast_v46,
+                          fast_v47=args.fast_v47)
     except ExportError as exc:
         print("export_policy: %s" % exc, file=sys.stderr)
         return 1

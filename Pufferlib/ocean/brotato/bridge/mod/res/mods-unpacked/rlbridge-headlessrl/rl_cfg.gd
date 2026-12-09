@@ -151,6 +151,13 @@ static func from_env() -> Dictionary:
 		"action_file": env_string("BROTATO_RL_ACTION_FILE", ""),
 		"policy_artifact": env_string("BROTATO_RL_POLICY_ARTIFACT",
 			"res://mods-unpacked/rlbridge-headlessrl/brotato_policy.json"),
+		# Optional in-process C++ GDNative .so path (zero-copy, zero TCP syscalls!).
+		"policy_so": env_string("BROTATO_RL_POLICY_SO", ""),
+		# Optional native C++ policy_server TCP port on 127.0.0.1 (0 = pure GDScript).
+		"policy_port": env_int("BROTATO_RL_POLICY_PORT", 0),
+		# Combat frame-skip K (0 = auto from policy artifact layout.combat_frame_skip,
+		# defaulting to 1 for parity and 4 for brotato_fast).
+		"combat_frame_skip": env_int("BROTATO_RL_COMBAT_FRAME_SKIP", 0),
 		# Full unlock: DebugService.generate_full_unlocked_save_file is set from
 		# mod_main._ready() (which runs while ModLoader, autoload #7, enters the
 		# tree) so that ProgressData (#10) takes the game's own fully-unlocked
@@ -172,15 +179,20 @@ static func from_env() -> Dictionary:
 		# RNG and mutates nothing, so a run with it must be byte-identical to the
 		# same run without it.
 		"enemy_diag": env_string("BROTATO_RL_ENEMY_DIAG", ""),
-		# Deterministic damage resolution (parity oracle).  unit.gd:611 defers the
-		# damage for every hurtbox/hitbox overlap, so the ORDER in which
+		"enemy_bin": env_string("BROTATO_RL_ENEMY_BIN", ""),
+		# Optional diagnostic intervention, NOT the retail combat oracle.
+		# unit.gd:611 defers damage for every hurtbox/hitbox overlap, so the ORDER in which
 		# simultaneous overlaps are resolved is the physics server's own
 		# `area_entered` emission order.  That order is not reproducible across
 		# runs (see the block comment on `_on_hurt_ordered`), and it decides which
 		# enemy a one-hit projectile damages.  With this on, the bridge takes the
 		# scene's hurt signal over and re-queues each step's events in ascending
 		# (victim instance id, hitbox instance id) order.
-		"order_hurts": env_bool("BROTATO_RL_ORDER_HURTS", true),
+		"order_hurts": env_bool("BROTATO_RL_ORDER_HURTS", false),
+
+		# Opt-in raw float32 observation dump path (bit-exact comparisons; the JSON
+		# trace prints at JSON.print default precision).
+		"obs_bin": env_string("BROTATO_RL_OBS_BIN", ""),
 		# Debug item/weapon grants: comma-separated source ids added through the
 		# game's own RunData.add_item()/add_weapon() after the run is configured.
 		"grant_items": env_string("BROTATO_RL_GRANT_ITEMS", ""),

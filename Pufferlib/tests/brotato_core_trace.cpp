@@ -131,8 +131,12 @@ int main(int argc, char **argv) {
         previous=tick;
         if (tick == 0) bt_core_observe(&state, obs);
         else bt_core_step(&state,action,obs,&reward,&terminal);
-        int enemy_nodes = 0;   /* observation count: live + death-animation nodes */
-        for (int e = 0; e < BT_MAX; e++) enemy_nodes += state.ealive[e] || state.edying[e] != 0;
+        int enemy_nodes = 0, live_enemies = 0;
+        for (int e = 0; e < BT_MAX; e++) {
+            if (state.eneutral[e]) continue; /* Neutral is not an Enemy node. */
+            enemy_nodes += state.ealive[e] || state.edying[e] != 0;
+            live_enemies += state.ealive[e] != 0;
+        }
         std::printf("{\"tick\":%d,\"action\":%d,\"hp\":%.9g,\"wave\":%d,\"enemies\":%d,\"enemy_nodes\":%d,\"x\":%.9g,\"y\":%.9g,\"reward\":%.9g,\"terminal\":%.9g,\"obs\":[",
             /* `hp` is the BRIDGE's field: RunData.get_player_current_health(0),
              * which is players_data.current_health only while a wave is in
@@ -144,7 +148,7 @@ int main(int argc, char **argv) {
              * state.hp and only phase 1/2 report state.max_hp -- which is where
              * a Demon purchase's stat_max_hp payment shows up. */
             tick,action,state.phase == 0 ? state.hp : state.max_hp,
-            state.wave,state.ecount,enemy_nodes,state.px,state.py,reward,terminal);
+            state.wave,live_enemies,enemy_nodes,state.px,state.py,reward,terminal);
         for (int i=0;i<out_size;i++) std::printf("%s%.9g",i?",":"",obs[i]);
         /* The sim's own legality row for this state, so a capture's per-row
          * bridge mask can be asserted equal to it (the end-to-end mask check:

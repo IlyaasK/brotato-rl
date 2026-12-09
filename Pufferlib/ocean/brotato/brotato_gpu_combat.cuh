@@ -214,6 +214,10 @@ BT_HD static void btf_combat_phase_wproj(BT_DEVICE BtState* s, BtfCombatArena* A
                                          int warp, int lane32, int bp) {
 #if defined(__CUDA_ARCH__)
     int mem = warp * 32 + lane32;
+    /* Deferred hits can stop/bounce shots before this frame's movement.
+     * Publish those changes before deriving post-motion scan bounds. */
+    if (mem == 0) (void)bt_wproj_flush_hits(s, &A->reward);
+    btf_group_sync(bp);
     BTF_FOR(i, BT_MAX_WPROJ, mem, bp) A->first_hit[i] = btf_combat_wproj_first_hit(s, i);
     btf_group_sync(bp);
     if (mem == 0) (void)bt_wproj_step_hint(s, &A->reward, A->first_hit);
@@ -280,6 +284,13 @@ BT_HD static void btf_combat_phase_player_contact(BT_DEVICE BtState* s, BtfComba
     if (mem == 0) bt_player_hurt_flush(s, &A->reward);   /* RNG + serial: contact + projectile halves */
     btf_group_sync(bp);
     BTF_FOR(i, BT_MAX, mem, bp) A->probe[i] = (unsigned char)bt_player_contact_probe(s, i);
+    btf_group_sync(bp);
+    /* Every reported pair is recorded (one deferred handler per pair next
+     * frame); the lowest slot stays the damage path.  One byte per slot, so
+     * lanes writing different slots never share a word. */
+    if (mem == 0) bt_zero_u8(s->e_contact, s->e_used);
+    btf_group_sync(bp);
+    BTF_FOR(i, BT_MAX, mem, bp) if (A->probe[i] && i < (int)s->e_used) s->e_contact[i] = 1;
     btf_group_sync(bp);
     int best = BT_MAX;
     BTF_FOR(i, BT_MAX, mem, bp) if (A->probe[i] && i < best) best = i;

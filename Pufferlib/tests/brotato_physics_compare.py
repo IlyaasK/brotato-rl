@@ -51,7 +51,7 @@ def main():
             if 'case' in row:
                 cases.setdefault(row['case'], []).append(row)
         required = {'free','overlap','unequal_mass','head_on','coincident','wall',
-            'kinematic_wall','filtered_player_enemy','fast_discrete'}
+            'kinematic_wall','filtered_player_enemy','fast_discrete','pinned_player_enemy','wall_stack'}
         if required - cases.keys():
             raise ValueError('Missing fixture cases: '+str(sorted(required-cases.keys())))
         failures = 0
@@ -60,11 +60,19 @@ def main():
             if len(rows) != 36 or [r['frame'] for r in rows] != list(range(36)):
                 raise ValueError('Incomplete frame sequence: '+name)
             native.bt_fixture_reset()
-            kinematic = name in ('kinematic_wall','filtered_player_enemy')
+            kinematic = name in ('kinematic_wall','filtered_player_enemy','pinned_player_enemy')
             count = len(rows[0]['bodies'])
+            # wall_stack: the core's solver is sensitive to body INDEX order exactly as the
+            # engine's effective order, and the engine's corresponds to WALL-FIRST (verified by
+            # the standalone harness that reproduced the engine's series to 4 decimals).  So for
+            # this case the wall takes index 0 and the bodies shift by one.
+            wall_first = (name == 'wall_stack')
+            offset = 1 if wall_first else 0
+            if wall_first:
+                native.bt_fixture_wall(0)
             for index, body in enumerate(rows[0]['bodies']):
-                radius = 24 if kinematic and index == 0 or name == 'wall' else 22 if name == 'filtered_player_enemy' else 20
-                native.bt_fixture_body(index,body['x'],body['y'],radius,
+                radius = 24 if kinematic and index == 0 or name == 'wall' else 22 if name in ('filtered_player_enemy','pinned_player_enemy','wall_stack') else 20
+                native.bt_fixture_body(index + offset,body['x'],body['y'],radius,
                     100 if name == 'unequal_mass' and index == 1 else 1,
                     int(kinematic and index == 0))
             if name in ('wall','kinematic_wall'):
@@ -74,16 +82,21 @@ def main():
             for row in rows[1:]:
                 for index in range(count):
                     if kinematic and index == 0:
-                        native.bt_fixture_player_step(-120 if name == 'kinematic_wall' else 120,
+                        native.bt_fixture_player_step(
+                            -120 if name == 'kinematic_wall' else 0 if name == 'pinned_player_enemy' else 120,
                             60 if name == 'kinematic_wall' else 0)
                     else:
-                        vx = 120 if name in ('free','head_on') and index == 0 else -120 if name in ('head_on','filtered_player_enemy','wall') else 36000 if name == 'fast_discrete' and index == 0 else 0
-                        vy = 60 if name in ('free','wall') else 0
-                        native.bt_fixture_velocity(index,vx,vy)
+                        vx = (197.0703 if name == 'pinned_player_enemy' and index == 1 else
+                            120 if name in ('free','head_on') and index == 0 else
+                            -120 if name in ('head_on','filtered_player_enemy','wall','wall_stack') else
+                            36000 if name == 'fast_discrete' and index == 0 else 0)
+                        vy = (66.5381 if name == 'pinned_player_enemy' and index == 1 else
+                            60 if name in ('free','wall') else 0)
+                        native.bt_fixture_velocity(index+offset,vx,vy)
                 native.bt_fixture_step()
                 for index, body in enumerate(row['bodies']):
                     values = (c.c_float*4)()
-                    native.bt_fixture_get(index,int(kinematic and index == 0),values)
+                    native.bt_fixture_get(index+offset,int(kinematic and index == 0),values)
                     for field, value in zip(('x','y','vx','vy'),values):
                         error = abs(body[field]-value)
                         maximum = max(maximum,error)

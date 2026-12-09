@@ -653,46 +653,32 @@ BT_HD static inline unsigned int btf_state_digest(const BtState* s) {
 }
 
 // ===========================================================================
-// 7. Phase map of bt_core_step (the schedule the parallel kernels must preserve)
+// 7. Scheduling boundaries of bt_core_step
 //
-// Order is the call order of bt_core_step. PAR = the intra-env parallelism the
-// phase admits without changing any per-object mutation order.
+// Kernel/profiler phase numbers are historical identifiers, NOT execution
+// order. A backend must preserve the current shared core's ordered boundaries:
 //
-//  #  phase                          object space        PAR kind      notes
-//  -- ------------------------------ ------------------- ------------- ----------------
-//  1  bt_birth_flush                births[] (<=256)    wide
-//  2  bt_enemy_pool_step            pool descriptors    wide + scan   ordered free-list pop
-//  3  bt_neutral_uid_step           neutral uid ring    wide
-//  4  bt_phys_step                  bodies + pairs      wavefront     GpuSolver; scan is
-//                                                                     ordered compaction
-//  5  enemy position snapshot       ealive[100]         wide
-//  6  player movement               scalar              serial
-//  7  regen/iframe/link refresh     scalar              serial
-//  8  scalar hot/lose_hp/alien_eyes item rows           wide          RNG: per-row U draws
-//  9  bt_spawn_poll                 queues (<=512)      wide/ordered  drains -> births
-// 10  bt_birth_advance              births[]            wide
-// 11  bt_fire_groups                group table         serial-ish    RNG: spawn timing
-// 12  enemy AI loop                 ealive[100]         wavefront*    RNG: cd + target picks
-// 13  wpn_dirty -> weapon stats     weapons[]           wide
-// 14  bt_wproj_step                 projectiles         wavefront*
-// 15  bt_melee_step                 melee slots         wavefront*
-// 16  bt_ranged_step                ranged slots        wavefront*
-// 17  charmed contact loop          enemy pairs         wide + apply
-// 18  projectile loop               proj x enemies      wide + apply
-// 19  consumables                   cons[]              wide
-// 20  player contact damage         scalar              serial        RNG: dodge
-// 21  death check                   enemies             ordered        RNG: loot rolls
-// 22  pet/structure motion          own BtPhysWorld     wavefront
-// 23  structure spawning/landmine   structures[]        wide
-// 24  burn ticks                    ealive[100]         wide + apply
-// 25  bt_core_observe               -> obs[161]         wide
+//   - internal burning timers, then WaveManager's integer-clock group pass;
+//   - EntitySpawner drain, then the existing births' process-group walk;
+//   - child-area pose capture and the enemy force callback;
+//   - player movement, regen/scalar effects, then enemy AI and death drift;
+//   - deferred projectile hits, birth callbacks, then pool returns;
+//   - deferred melee/ranged shoots and the remaining combat/owned-entity work;
+//   - separate contact apply/probe hooks and the item-effect hook;
+//   - end-wave clocks and audiovisual queues;
+//   - enemy-world physics integration using the previously committed command;
+//   - publish the next item-area query flush, reward and 203-value observation.
 //
-//  * wavefront only where the loop body writes just its own entity's slot; any
-//    enumeration above the loop (ordinal/allocation counters) and any immediate
-//    cross-entity damage must become records + the ordered apply. That
-//    conversion is GpuCombat's deliverable; btf_bin_by_key is its half.
+// Physics2DServer::step follows the node walk and MessageQueue flush, not the
+// other way round (pinned engine main.cpp:2389-2408). Cached Unit commands and
+// lagged child-area transforms are distinct from body velocity and position.
+// Parallel per-object work is legal only if its ordered commit preserves these
+// boundaries, RNG order, allocation order and each object's mutation order.
 //
-//  NON-COMBAT EXITS: bt_core_step leaves through an early return before phase 1
+// Per-object loops may use wavefront work; shared allocation, RNG-consuming
+// mutation and cross-entity damage require an ordered sequencer.
+//
+//  NON-COMBAT EXITS: bt_core_step leaves before the arena scheduler
 //    on a shop frame (phase 1), a level-up frame (phase 2) and the GO frame's
 //    transition tick (shop_go_pending), which builds the next wave's arena with
 //    one frame of wave clock and no arena work at all -- the freshly loaded Main
@@ -701,14 +687,11 @@ BT_HD static inline unsigned int btf_state_digest(const BtState* s) {
 //    warp-uniform; a lane-scheduled kernel must take it as one unit and must not
 //    run any phase below for that tick.
 // ===========================================================================
+// Retained profiler slot count; this is not a sequential schedule.
 #define BTF_PHASE_COUNT 25
 
-// DRIFT NOTE (FrameOrder landed this after the table above was written): the
-// player/enemy contact APPLY half is now a separate serial section
-// BT_CONTACT_APPLY_PHASE placed immediately BEFORE BT_ITEMSFX_PHASE, while
-// BT_CONTACT_PHASE (probe) keeps its old position. So the row 20/24 area has
-// split into (probe, apply) around the itemsfx phase; the number of serial
-// sections is unchanged. Any kernel that reorders work relative to the tick must
-// respect these two hook boundaries, not the old single contact block.
+// Contact APPLY and probe remain separate. Respect BT_CONTACT_APPLY_PHASE,
+// BT_CONTACT_PHASE and BT_ITEMSFX_PHASE at their shared-core callsites rather
+// than inferring their order from legacy profiler numbers.
 
 #endif // PUFFER_BROTATO_GPU_FRAMEWORK_CUH

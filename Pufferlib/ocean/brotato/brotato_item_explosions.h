@@ -1,3 +1,7 @@
+
+#if !defined(__CUDA_ARCH__)
+#include <stddef.h>   /* size_t: this header is compiled as C in the web build */
+#endif
 /* brotato_item_explosions.h -- the item/pet/structure EXPLOSION lifecycle.
  *
  * This module owns the source's position-based explosion that is NOT the Bull's

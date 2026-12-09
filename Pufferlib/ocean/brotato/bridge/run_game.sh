@@ -45,6 +45,21 @@
 #   BROTATO_XVFB          Linux: auto (default) wraps with xvfb-run when there is
 #                         no display; 0 disables; 1 forces xvfb-run
 #   BROTATO_XVFB_SCREEN   Linux: xvfb screen spec (default 1280x720x24)
+#   BROTATO_NO_RENDER_LOOP
+#                         pass --disable-render-loop (default 1).  Render-thread
+#                         work varies the engine's allocation interleaving, which
+#                         feeds pointer-keyed iteration order inside the physics
+#                         server; identical-seed runs then diverge.  Set 0 to
+#                         restore the previous behaviour.
+#   BROTATO_ASLR          Linux: run under `setarch <arch> -R` so the address
+#                         space is not randomised (default 0 = ASLR off).  Set 1
+#                         to keep the system default.  Measured over 827-tick
+#                         identical-seed pairs, max |delta| across the 203
+#                         observations: default 0.0656, ASLR off 4.77e-06,
+#                         ASLR off + --disable-render-loop 7.15e-07.  These two
+#                         switches only remove run-to-run variance; neither
+#                         changes game logic (verified: the same trajectory is
+#                         produced, to within the engine's own remaining noise).
 #   BROTATO_CHAR          profile character id          (default character_bull)
 #   BROTATO_WEAPON        explicit starting weapon id string, e.g. weapon_pistol
 #                         (default empty: the character's own starting weapons)
@@ -89,13 +104,11 @@
 #                         (the acceptance gates still reject an inert bridge)
 #   BROTATO_SKIP_BUILD    set to 1 to reuse an existing Brotato.rl.pck
 #   BROTATO_NO_LAUNCH     set to 1 to build and validate only
-#   BROTATO_RL_ORDER_HURTS 1 (default) = the bridge resolves a step's simultaneous
-#                         hurtbox/hitbox overlaps in a fixed order (ascending
-#                         victim instance id).  The engine's own order is
-#                         pointer-ordered and is NOT reproducible between runs of
-#                         the same binary, which makes a capture a sample rather
-#                         than an oracle (migration/HANDOFF.md: "the real game is
-#                         not run-to-run deterministic"); 0 reproduces retail.
+#   BROTATO_RL_ORDER_HURTS 0 (default) preserves retail overlap ordering.
+#                         1 is a diagnostic intervention: sort simultaneous
+#                         hits by victim/hitbox creation id for repeatability.
+#                         It can change which enemy a non-piercing shot hits;
+#                         never treat those scores as retail-game performance.
 #   BROTATO_RL_ENEMY_DIAG  path prefix: writes the observer's per-tick enemy view
 #                         (path) and the Hurtbox area_entered order (path.events)
 #                         for determinism work; empty = off.  Read-only.
@@ -210,8 +223,10 @@ fi
 # the observation schema needs weapons/characters tables that a tables file
 # from an older core does not carry.  A stale artifact would fail the bridge's
 # boot (rl_obs requires the weapons/characters tables).
-echo "smoke: generating observation tables into $EXTERNAL_ROOT"
-python3 "$TABLES_GEN" --output "$EXTERNAL_ROOT/brotato_obs_tables.json"
+if [[ "${BROTATO_SKIP_BUILD:-0}" != "1" ]] || [[ ! -f "$EXTERNAL_ROOT/brotato_obs_tables.json" ]]; then
+	echo "smoke: generating observation tables into $EXTERNAL_ROOT"
+	python3 "$TABLES_GEN" --output "$EXTERNAL_ROOT/brotato_obs_tables.json"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Stage the engine.
@@ -338,11 +353,9 @@ export BROTATO_RL_ENDLESS="${BROTATO_RL_ENDLESS:-${BROTATO_ENDLESS:-0}}"
 # Shorten every wave (DebugService.custom_wave_duration) so a bounded run reaches
 # shops with enemies still spawning; -1 keeps the game's own wave durations.
 export BROTATO_RL_WAVE_SECONDS="${BROTATO_RL_WAVE_SECONDS:-${BROTATO_WAVE_SECONDS:--1}}"
-# Deterministic damage resolution (mod default is on): the physics server reports
-# a step's simultaneous hurtbox/hitbox overlaps in a pointer-ordered sequence that
-# is not reproducible between runs, and that order decides which enemy a one-hit
-# projectile damages.  Pinned here so a capture from this launcher is an oracle.
-export BROTATO_RL_ORDER_HURTS="${BROTATO_RL_ORDER_HURTS:-1}"
+# Preserve the shipped engine's combat ordering. Fixed-order diagnostics are
+# explicitly opt-in; sorting simultaneous hits changes gameplay outcomes.
+export BROTATO_RL_ORDER_HURTS="${BROTATO_RL_ORDER_HURTS:-0}"
 # Runtime loader diagnostics (which options/args the loader actually resolved).
 export BROTATO_RL_DIAG="$OUT_DIR/rl_bridge_diag${TAG_SUFFIX}.json"
 # Retail DLC pack: under the editor feature the game's own lookup resolves to
@@ -363,6 +376,13 @@ fi
 # --enable-mods is the loader's own CLI toggle (mod_loader.gd:46 honours it when
 # REQUIRE_CMD_LINE is set); passing it is harmless here and pins the intent.
 CLI_ARGS=(--main-pack "$PATCHED_PCK" --fixed-fps 60 --audio-driver Dummy --enable-mods)
+# Reproducibility: the render loop is the last thread still doing work whose
+# timing varies the engine's allocation interleaving (see BROTATO_NO_RENDER_LOOP
+# in the header).  --fixed-fps 60, the Dummy audio driver and this switch were
+# measured together: they do not alter game logic, only run-to-run variance.
+if [[ "${BROTATO_NO_RENDER_LOOP:-1}" == "1" ]]; then
+	CLI_ARGS+=(--disable-render-loop)
+fi
 # Godot 3.7.dev1 has no --disable-audio flag (checked against the engine binary),
 # so the dummy audio driver is the equivalent switch.
 if [[ "$NO_WINDOW" == "1" ]]; then
@@ -386,6 +406,16 @@ if [[ "$PLATFORM" != "Darwin" ]]; then
 		command -v xvfb-run >/dev/null 2>&1 || die "no DISPLAY and xvfb-run is not installed"
 		LAUNCH_CMD=(xvfb-run -a -s "-screen 0 ${BROTATO_XVFB_SCREEN:-1280x720x24}" "$BUNDLED_ENGINE")
 	fi
+fi
+
+# Reproducibility: address-space randomisation feeds pointer-keyed iteration
+# order in the engine (the physics server's area/pair ordering decides which
+# simultaneous hurtbox/hitbox overlap resolves first), which made identical-seed
+# runs diverge at tick ~577 with a 0.0656 observation spread.  Disabling it
+# drops that to 4.77e-06; --disable-render-loop takes it to 7.15e-07.  The whole
+# launch tree (including xvfb-run) inherits ADDR_NO_RANDOMIZE.
+if [[ "${BROTATO_ASLR:-0}" == "0" ]] && command -v setarch >/dev/null 2>&1; then
+	LAUNCH_CMD=(setarch "$(uname -m)" -R "${LAUNCH_CMD[@]}")
 fi
 
 if [[ "${BROTATO_KEEP_ISO_HOME:-0}" != "1" ]]; then
@@ -430,24 +460,29 @@ DEADLINE=$((SECONDS + WATCHDOG_SECONDS))
 # after the run instead (and the capture is not published), so a bug stays loud
 # without destroying the evidence.
 FAIL_MARKERS='Mods are currently disabled|Parse Error|Failed to load script|Cannot open file|invalid Info.plist'
+BOOT_CONFIRMED=0
 while kill -0 "$ENGINE_PID" 2>/dev/null; do
-	if grep -qE "$FAIL_MARKERS" "$LOG" 2>/dev/null; then
-		EARLY_FAIL="fatal marker in the engine log"
-		echo "smoke: $EARLY_FAIL; stopping early instead of waiting the watchdog" | tee -a "$LOG"
-		grep -m3 -E "$FAIL_MARKERS" "$LOG" | sed 's/^/smoke:   /' >&2 || true
-		kill_engine TERM
-		sleep 1
-		kill_engine KILL
-		break
-	fi
-	if (( SECONDS - (DEADLINE - WATCHDOG_SECONDS) >= BOOT_GRACE )) && ! grep -q RLBRIDGE "$LOG" 2>/dev/null; then
-		EARLY_FAIL="no RLBRIDGE output after ${BOOT_GRACE}s (the mod never loaded)"
-		echo "smoke: $EARLY_FAIL; stopping early" | tee -a "$LOG"
-		tail -5 "$LOG" >&2 || true
-		kill_engine TERM
-		sleep 1
-		kill_engine KILL
-		break
+	if (( BOOT_CONFIRMED == 0 )); then
+		if grep -qE "$FAIL_MARKERS" "$LOG" 2>/dev/null; then
+			EARLY_FAIL="fatal marker in the engine log"
+			echo "smoke: $EARLY_FAIL; stopping early instead of waiting the watchdog" | tee -a "$LOG"
+			grep -m3 -E "$FAIL_MARKERS" "$LOG" | sed 's/^/smoke:   /' >&2 || true
+			kill_engine TERM
+			sleep 1
+			kill_engine KILL
+			break
+		fi
+		if grep -q "RLBRIDGE: arena scene active" "$LOG" 2>/dev/null; then
+			BOOT_CONFIRMED=1
+		elif (( SECONDS - (DEADLINE - WATCHDOG_SECONDS) >= BOOT_GRACE )) && ! grep -q RLBRIDGE "$LOG" 2>/dev/null; then
+			EARLY_FAIL="no RLBRIDGE output after ${BOOT_GRACE}s (the mod never loaded)"
+			echo "smoke: $EARLY_FAIL; stopping early" | tee -a "$LOG"
+			tail -5 "$LOG" >&2 || true
+			kill_engine TERM
+			sleep 1
+			kill_engine KILL
+			break
+		fi
 	fi
 	if (( SECONDS >= DEADLINE )); then
 		echo "smoke: watchdog expired after ${WATCHDOG_SECONDS}s; terminating pid $ENGINE_PID" | tee -a "$LOG"
@@ -460,7 +495,11 @@ while kill -0 "$ENGINE_PID" 2>/dev/null; do
 		WATCHDOG_FIRED=1
 		break
 	fi
-	sleep 1
+	if (( BOOT_CONFIRMED == 1 )); then
+		sleep 0.4
+	else
+		sleep 0.1
+	fi
 done
 
 set +e

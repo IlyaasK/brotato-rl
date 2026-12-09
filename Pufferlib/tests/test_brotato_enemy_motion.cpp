@@ -569,10 +569,12 @@ int main(void) {
         A.bonus_gold = 0;
         int g = place_gold(&A, 1050.0f, 1000.0f, 1);   /* in the 100 attract, out of the 30 pickup */
         check(g >= 0, "gold placed");
+        bt_mob_gold_query(&A, 1); /* query flush precedes the node walk */
         bt_enemy_lifecycle_tick(&A);
         check(A.mat_mob[g] == mob, "claimed by the evil_mob");
         check(A.matx[g] < 1050.0f, "stepped toward the mob");
         A.matx[g] = 1000.0f; A.maty[g] = 990.0f;       /* inside the pickup circle */
+        bt_mob_gold_query(&A, 1);
         bt_enemy_lifecycle_tick(&A);
         check(A.matalive[g] == 0, "gold eaten");
         check(A.emob_count[mob] == 1, "gold_count += the coin value");
@@ -588,12 +590,14 @@ int main(void) {
         A.emob_count[mob] = 9; A.emob_evo[mob] = 0; A.bonus_gold = 0;
         float hp1 = A.emax[mob];
         place_gold(&A, 1000.0f, 990.0f, 1);
+        bt_mob_gold_query(&A, 1);
         bt_enemy_lifecycle_tick(&A);
         check(A.emob_count[mob] == 10 && A.emob_evo[mob] == 1, "evolves at 10");
         check_near(A.ebonus[mob], -125.0f, 0.0f, "bonus_speed = -(125*1)");
         check_near(A.emax[mob], hp1, 1e-3f, "health *= int(1 + 0.5*1) = 1");
         A.emob_count[mob] = 19; A.bonus_gold = 0;
         place_gold(&A, 1000.0f, 990.0f, 1);
+        bt_mob_gold_query(&A, 1);
         bt_enemy_lifecycle_tick(&A);
         check(A.emob_evo[mob] == 2, "evolves at 20");
         check_near(A.ebonus[mob], -250.0f, 0.0f, "bonus_speed = -(125*2)");
@@ -1003,6 +1007,8 @@ int main(void) {
         A.ecount = 0; A.matcount = 0;
         A.px = 1000.0f; A.py = 500.0f;
         put(&A, 0, pred, 1300.0f, 500.0f);      /* 300 px: inside max_range 500 */
+        /* Keep moving until the lock; target arrival is tested separately. */
+        A.espd[0] = 30.0f;
         float obs[BT_OBS_SIZE], rew, term;
         bt_core_step(&A, 0, obs, &rew, &term);  /* newborn hold: no Unit update */
         A.eatk[0] = (float)pred_cd;             /* the spawn `_ready` get_cd() */
@@ -1061,6 +1067,24 @@ int main(void) {
         }
         check(armed_at > 0 && dash_end == armed_at + (int)chg_dash,
               "the charger's dash holds exactly the unlock Timer's frames");
+    }
+
+    printf("[force callback] snap instead of overshooting a nearby movement target\n");
+    {
+        reset_all(&A, 803u);
+        int kind = find_kind("baby_alien");
+        put(&A, 0, kind, A.px + 2.0f, A.py);
+        A.e_hold_tick[0] = -1;
+        A.iframe = A.p_hurtbox_frames = 1000.0f;
+        A.e_cmdvx[0] = -240.0f; A.e_cmdvy[0] = 0.0f;
+        A.phys.bodies[0].vel = bt_v2(-240.0f, 0.0f);
+        float obs[BT_OBS_SIZE], rew, term;
+        bt_core_step(&A, 0, obs, &rew, &term);
+        check_near(A.ex[0], A.px, 0.0f,
+                   "the previous command crossing the target snaps onto it");
+        bt_core_step(&A, 0, obs, &rew, &term);
+        check_near(A.ex[0], A.px, 0.0f,
+                   "arrival does not oscillate across the target on the next step");
     }
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

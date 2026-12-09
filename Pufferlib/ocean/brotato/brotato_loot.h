@@ -91,6 +91,87 @@
 #define BT_LOOT_ITEM_PUSH_STOP2 400.0f        /* distance_squared_to() > 400 stops the push-back */
 #define BT_LOOT_ITEM_SNAP_EPS 1e-5f           /* Vector2.move_toward CMP_EPSILON snap */
 #define BT_LOOT_TWO_PI 6.2831853f             /* 2 * PI, as the drop rotation bound */
+/* items/global/item.tscn:7-8 -- the Item scene's ONE CollisionShape2D is a
+ * RectangleShape2D with `extents = Vector2( 16, 16 )` (half extents), and neither
+ * gold.tscn nor consumable.tscn overrides it.  Every dropped item is therefore a
+ * 32x32 box centred on its own origin (item.gd:38 rotates that box). */
+#define BT_LOOT_ITEM_HALF 16.0f
+/* items/materials/gold_bag.tscn:19-21 -- the GoldBag's CollisionShape2D is a
+ * CircleShape2D radius 24 with no position offset, so the bag's area is that
+ * circle centred on the bag's own origin. */
+#define BT_LOOT_BAG_R 24.0f
+
+/* ---------------------------------------------------------------------------
+ * The overlap every dropped-item Area2D query in this header IS: a CIRCLE
+ * against the Item's ROTATED BOX (item.tscn:7 RectangleShape2D half extents 16,
+ * turned by the node's `rotation`, which gold.gd's drop draws afresh per gold).
+ *
+ * Godot performs area/area detection in Area2Pair2DSW::setup
+ * (servers/physics_2d/area_pair_2d_sw.cpp:33-44): CollisionSolver2DSW::solve
+ * with a null point callback, i.e. the SAT boolean "do the shapes overlap"
+ * (collision_solver_2d_sw.cpp:32 `#define collision_solver
+ * sat_2d_calculate_penetration`).  For a circle that predicate is exactly
+ * `distance(centre, rectangle) <= radius`: SAT's candidate axes are the
+ * rectangle's two face normals plus the circle-centre-to-corner axes, and a
+ * separate axis exists iff the centre is farther than the radius from the
+ * rectangle.  So the closest-point test below is the same predicate -- not a
+ * widened radius or tolerance -- and TOUCHING counts as an overlap, matching the
+ * engine's `dmin > 0.0 || dmax < 0.0` separation test and bt_circle_overlap.
+ *
+ * The item transform is rotation+translation only (item.gd:38 drop() writes
+ * global_position and rotation; gold.tscn/consumable.tscn override no transform
+ * and no scale), so the circle offset the caller passes is already expressed in
+ * the item's frame and the matrix below is Matrix32(rotation).basis_xform_inv --
+ * `(e0 . d, e1 . d)` with e0 = (cos, sin), e1 = (-sin, cos) -- computed with the
+ * same float cosf/sinf Matrix32(real_t, Vector2) uses (math_funcs.h:53-57).
+ *
+ * WHEN that overlap is read (the query/flush timing) -- Main::iteration runs,
+ * per physics frame N:
+ *     Physics2DServer::sync(); Physics2DServer::flush_queries();  <- frame N
+ *     MainLoop::iteration()  -> every node's _physics_process      <- ITEMS MOVE
+ *     Physics2DServer::step() -> broadphase + Area2Pair2DSW::setup <- the overlap
+ * so the overlap frame N's step evaluates uses the transforms frame N's own
+ * movements wrote, and the resulting area_entered is emitted by frame N+1's
+ * flush_queries -- BEFORE frame N+1's movement.  Measured on the pinned engine
+ * (~/nv_tmp/pickup_timing_oracle: a box at x=100 stepping -10/frame): the pickup
+ * callback fires on physics_frame 7 with the item still at 40 -- its
+ * end-of-frame-6 pose -- and only then moves it to 30.
+ *
+ * A single-pass sim therefore has to read the query against the frame's
+ * START-of-frame pose and apply the effect in that same frame, i.e. BEFORE the
+ * item's own item.gd step: the item is taken at that pose, and it does NOT move
+ * on the frame it is taken (pickup() -> reset() turns its _physics_process off
+ * before the node walk).  Reading the pose AFTER the step lands the effect one
+ * frame late; reading `monitorable` after the step lands it one frame early,
+ * because the flag is set by the idle phase's own step and is only visible to
+ * the NEXT frame's step (the broadphase pair is built there).
+ * ------------------------------------------------------------------------- */
+BT_HD static inline int bt_loot_circle_item_overlap(float cx, float cy, float radius,
+                                                    float ix, float iy, float rot) {
+    float c = bt_cosf(rot), s = bt_sinf(rot);
+    float dx = cx - ix, dy = cy - iy;
+    float lx = c * dx + s * dy;                 /* basis_xform_inv(delta) */
+    float ly = -s * dx + c * dy;
+    float qx = bt_clampf(lx, -BT_LOOT_ITEM_HALF, BT_LOOT_ITEM_HALF);
+    float qy = bt_clampf(ly, -BT_LOOT_ITEM_HALF, BT_LOOT_ITEM_HALF);
+    float ex = lx - qx, ey = ly - qy;
+    return ex * ex + ey * ey <= radius * radius;
+}
+
+/* player.tscn:1347-1369: ItemAttractArea and ItemPickupArea are Area2Ds (layer 0,
+ * mask 96 = the item layer 32 | gold layer 64, monitoring on) whose shapes are
+ * the pickup_range-scaled magnet circle centred on the player root and a fixed
+ * CircleShape2D radius 32 at (0,-24) (BT_PICKUP_Y).  Both monitor the SAME
+ * rotated item box above. */
+BT_HD static inline int bt_loot_player_pickup_overlap(float px, float py,
+                                                      float ix, float iy, float rot) {
+    return bt_loot_circle_item_overlap(px, py + BT_PICKUP_Y, BT_PICKUP_R, ix, iy, rot);
+}
+
+BT_HD static inline int bt_loot_player_attract_overlap(float px, float py, float attract,
+                                                       float ix, float iy, float rot) {
+    return bt_loot_circle_item_overlap(px, py + BT_ATTRACT_Y, attract, ix, iy, rot);
+}
 /* main.tscn gold_sprites export size (11 textures); gold_sprites.pick_random()
  * consumes one global draw regardless. */
 #define BT_LOOT_GOLD_SPRITES 11
@@ -430,8 +511,13 @@ BT_HD static void bt_loot_spawn_gold(BT_DEVICE BtState* s, float value, float x,
         if (slot < 0) { s->pend_overflow = 1; s->pend_drop_mat++; return; }
         float angle;
         bt_loot_gold_arc(s, x, y, spread, s->mat_arc[slot], &angle);
-        (void)angle;   /* renderer rotation; consumed to keep the stream aligned */
         bt_spawn_material(s, x, y, BT_LOOT_GOLD_VALUE);   /* same first free slot */
+        /* item.gd:38 `rotation = p_rotation`: the angle bt_loot_gold_arc drew IS
+         * the gold's box orientation (main.gd:736 rand_range(0, 2*PI)), and the
+         * circle/box overlap every pickup, attract and bag query runs reads it.
+         * It was already being drawn to keep the RNG stream aligned; it is now
+         * also state. */
+        s->mat_rot[slot] = angle;
         s->mat_attr[slot] = 0;                            /* attracted_by = null */
     }
 }
@@ -774,10 +860,13 @@ BT_HD static void bt_loot_wave_end_begin(BT_DEVICE BtState* s) {
         s->mat_mob[m] = -1;
         s->mat_by[m] = 0;                    /* player gold pickup is disabled */
     }
+    /* main.gd:1005-1010 sets attracted_by directly, bypassing the player health
+     * gate that _attract_nearby_consumables has -- but it walks
+     * `_get_shuffled_live_players()`, so a run whose players are all dead hands
+     * nothing out and the items stay where they are until the room is freed. */
+    if (s->hp > 0.0f)
     for (int i = 0; i < (int)s->con_used; i++) {
         if (!s->conalive[i]) continue;
-        /* main.gd:1005-1010 sets attracted_by directly, bypassing the player
-         * health gate that _attract_nearby_consumables has. */
         s->con_attr[i] = 1;
     }
 }
@@ -788,61 +877,97 @@ BT_HD static void bt_loot_wave_end_begin(BT_DEVICE BtState* s) {
  * bt_loot_wave_end_drop_remaining. */
 BT_HD static int bt_loot_con_ordered_slot(BT_DEVICE BtState* s, int k);
 
-BT_HD static void bt_loot_wave_end_step(BT_DEVICE BtState* s) {
+/* The wave-end window's flushed callbacks (main.gd:963-1010 clean_up_room's set-up
+ * plus the GoldBag's own area):
+ *   - GOLD (main.gd:1002-1004 moves every live gold's collision layer to
+ *     BONUS_GOLD_BIT and points it at the bag): gold_bag.tscn:19-21 is a
+ *     CircleShape2D radius 24 on the bag, so the overlap is that circle against
+ *     the gold's ROTATED box.  Reaching it runs Gold.pickup(-1) ->
+ *     on_gold_picked_up with player_index == -1: RunData.add_bonus_gold, and a
+ *     return BEFORE the pickup sound, the double-gold roll, the heal roll and the
+ *     materials/XP loop -- the BAG then plays its OWN pickup sound, i.e. exactly
+ *     one global draw per collected gold.  A gold still in push-back/idle is not
+ *     monitorable, so the engine only builds the pair once the idle phase has
+ *     turned it on.
+ *   - CONSUMABLE (main.gd:1005-1010 hands every non-damage consumable to a live
+ *     player): the ordinary ItemPickupArea take -> bt_loot_consumable_take.
+ * Both are the window's flushed area callbacks, so they run in the frame's
+ * item-callback pass at bt_core_step's ENTRY, with the poses the engine's own
+ * previous step tested (the items at their end-of-previous-frame positions, the
+ * player and the bag still at px/py); the window's flight is
+ * bt_loot_wave_end_step, later in the frame. */
+BT_HD static int bt_loot_gold_ordered_slot(BT_DEVICE BtState* s, int k);
+
+BT_HD static void bt_loot_wave_end_query(BT_DEVICE BtState* s, int player_live) {
     float bx, by;
     bt_loot_bag_pos(s, &bx, &by);
-    /* Both loops walk the source's INSERTION order (the game's Consumables /
-     * _active_golds containers are append-ordered, and their nodes'
-     * _physics_process runs in tree order), so a frame in which several items
-     * arrive resolves them oldest-first. */
     {
         int live_g = 0;
         for (int m = 0; m < (int)s->mat_used; m++) if (s->matalive[m]) live_g++;
         for (int k = 0; ; ) {
-            /* bt_loot_gold_ordered_slot's contract is k < #live gold (it returns a
-             * stale slot once k runs past the table), so the walk is bounded by the
-             * live count; a removed (banked) coin keeps k so the next k-th is the
-             * next live coin, an unarrived one advances k. */
             if (k >= live_g) break;
             int m = bt_loot_gold_ordered_slot(s, k);
             if (m < 0 || !s->matalive[m]) break;
-            (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m], &s->mat_attr[m],
-                                    0, bx, by, BT_DT);
-            if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) { k++; continue; }   /* push-back/idle */
-            float dx = s->matx[m] - bx, dy = s->maty[m] - by;
-            if (!(dx * dx + dy * dy <= BT_LOOT_ITEM_SNAP_EPS)) { k++; continue; }
+            if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f ||
+                !bt_loot_circle_item_overlap(bx, by, BT_LOOT_BAG_R,
+                                             s->matx[m], s->maty[m], s->mat_rot[m])) {
+                k++;
+                continue;
+            }
             s->bonus_gold += (int)s->matval[m];                     /* add_bonus_gold */
-            /* gold_bag.gd:_on_GoldBag_area_entered plays the BAG's own pickup
-             * sound after `gold.pickup(-1)`: one global draw per gold collected
-             * (Utils.get_rand_element over its 5-sound array). */
             (void)bt_rng_bounded(&s->rng, BT_LOOT_GOLD_BAG_SOUNDS);
             if (s->bonus_gold < 0) s->bonus_gold = 0;
             s->matalive[m] = 0;
             s->matcount--;
-            s->mat_attr[m] = 0;
-            s->mat_by[m] = 0;
-            s->mat_home[m] = 0;
-            s->mat_mob[m] = -1;
-            live_g--;
+            s->mat_attr[m] = 0; s->mat_by[m] = 0; s->mat_home[m] = 0; s->mat_mob[m] = -1;
+            live_g--;   /* removed slot: k stays (the next k-th is the next coin) */
         }
     }
     {
+        /* Only a LIVE player takes them: the window's consumable hand-off goes to
+         * `_get_live_players()` (main.gd:1005-1010), and die() left the areas of a
+         * dead one monitoring-off (player.gd:619-639).  The gold half above is the
+         * bag's own area, which exists either way. */
         int live = 0;
-        for (int i = 0; i < (int)s->con_used; i++) if (s->conalive[i]) live++;
+        if (player_live)
+            for (int i = 0; i < (int)s->con_used; i++) if (s->conalive[i]) live++;
         for (int k = 0; ; ) {
             if (k >= live) break;
             int i = bt_loot_con_ordered_slot(s, k);
             if (i < 0 || !s->conalive[i]) break;
-            float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-            (void)bt_loot_item_step(&s->conx[i], &s->cony[i], s->con_arc[i], &s->con_attr[i],
-                                    0, ax, ay, BT_DT);
-            s->conspd[i] = s->con_arc[i][BT_LOOT_ARC_SPEED];
-            if (s->con_arc[i][BT_LOOT_ARC_MON] == 0.0f) { k++; continue; }
-            float pdx = s->px - s->conx[i], pdy = (s->py + BT_PICKUP_Y) - s->cony[i];
-            if (!(pdx * pdx + pdy * pdy < BT_PICKUP_R * BT_PICKUP_R)) { k++; continue; }
+            if (s->con_arc[i][BT_LOOT_ARC_MON] == 0.0f ||
+                (s->con_attr[i] != 0 && s->con_attr[i] != 1) ||
+                !bt_loot_player_pickup_overlap(s->px, s->py, s->conx[i], s->cony[i], 0.0f)) {
+                k++;
+                continue;
+            }
             bt_loot_consumable_take(s, i);   /* removes slot i: live drops, k stays */
             live--;
         }
+    }
+}
+
+/* One frame of the wave-end item FLIGHT (item.gd:26-70): gold toward the bag,
+ * consumables toward the player.  The callbacks that bank a gold or take a
+ * consumable are bt_loot_wave_end_query, which the NEXT frame's item-callback
+ * pass runs at bt_core_step's entry -- where the engine's flush_queries sits --
+ * so what moves here is exactly item.gd's own _physics_process and nothing else.
+ * Items that have not arrived by the end of the window are dropped by
+ * bt_loot_wave_end_drop_remaining.  Order is irrelevant to the motion (each item
+ * integrates from its own state), so this walks slot order. */
+BT_HD static void bt_loot_wave_end_step(BT_DEVICE BtState* s) {
+    float bx, by;
+    bt_loot_bag_pos(s, &bx, &by);
+    for (int m = 0; m < (int)s->mat_used; m++) {
+        if (!s->matalive[m]) continue;
+        (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m], &s->mat_attr[m],
+                                0, bx, by, BT_DT);
+    }
+    for (int i = 0; i < (int)s->con_used; i++) {
+        if (!s->conalive[i]) continue;
+        (void)bt_loot_item_step(&s->conx[i], &s->cony[i], s->con_arc[i], &s->con_attr[i],
+                                0, s->px, s->py + BT_ATTRACT_Y, BT_DT);
+        s->conspd[i] = s->con_arc[i][BT_LOOT_ARC_SPEED];
     }
 }
 

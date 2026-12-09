@@ -1,16 +1,16 @@
 // brotato_gpu_spawn.cuh -- intra-environment GPU scheduling of the Brotato
 // SPAWN phases. OWNER: GpuSpawn.
 //
-// SCOPE (bt_core_step phase map, brotato_gpu_framework.cuh section 7)
-//   1  bt_birth_flush            deferred boundary: ready births -> units
-//   2  bt_enemy_pool_step        pool descriptor ring + per-kind free stacks
-//   2b bt_struct_pool_tick       deferred structure/pet node dies
-//   9  bt_spawn_poll             EntitySpawner drain -> births
-//  10  bt_birth_advance          EntityBirth countdown + reloc + ready
-//  19  consumable/material loot  Item lifecycle motion + pickup
-//  21  deaths -> loot            bt_mark_enemy_dead in slot order
-//  +   cull at max_enemies       bt_group_perf_cull (entity_spawner.gd:150-165)
-//  +   reserve-slot cull          bt_reserve_slot full-branch safety net
+// SCOPE (scheduling boundaries: brotato_gpu_framework.cuh section 7)
+//   bt_spawn_poll             node-walk EntitySpawner drain -> births
+//   bt_birth_advance          excludes births attached during the current walk
+//   bt_birth_flush            deferred boundary, after queued projectile hits
+//   bt_enemy_pool_step        after birth allocation, before weapon shoots
+//   bt_struct_pool_tick       deferred structure/pet node dies
+//   consumable/material loot  item lifecycle motion + query-flush pickup
+//   deaths -> loot            bt_mark_enemy_dead in source callback order
+//   cull at max_enemies       bt_group_perf_cull (entity_spawner.gd:150-165)
+// Legacy phase numbers below identify kernels; they do not specify call order.
 //
 // THE ONE RULE (framework): every kernel here is BIT-EXACT against the CPU
 // core. Nothing is re-implemented: each phase calls the very same BT_HD
@@ -493,231 +493,65 @@ btg_group_perf_cull_kernel(BtState* __restrict__ base, size_t stride, int n) {
 }
 
 // ===========================================================================
-// Phase 19: consumable + material Item lifecycle motion, then pickup.
+// Phase 19: consumable + material Item lifecycle MOTION (item.gd:26-70).
 //
-// The motion (bt_loot_item_step + the evil_mob steal + the attract claim) is
-// per-item and reads only the item's own fields, the frame's player position
-// and bt_scalar_attract_radius -- all frame constants. It runs on the warp. The
-// pickup tail mutates shared player state (materials, XP, hp, the death-event
-// drain) and draws RNG, so it is committed in ascending slot order.
-//
-// EXACTNESS GUARDS (fallback to the serial loop for that one env):
-//   * a material pickup runs bt_drain_death_events, which can kill/spawn an
-//     enemy an evil_mob (mat_mob >= 0) later material tracks -> if a pickup
-//     happens AND any material is mob-owned, the material loop is serial;
-//   * a consumable pickup heals, and a later consumable's attract claim reads
-//     hp -> below max HP the consumable loop is serial;
-//   * a material spawned mid-commit by a drain is stepped inline when the serial
-//     loop would reach it (its slot index not yet passed).
+// The flushed area callbacks that claim, steal or bank an item are NOT here:
+// they run once per env in bt_item_callback_pass, the first act of bt_core_step
+// (Main::iteration's flush_queries), and this phase is the item.gd movement that
+// follows them in the frame -- exactly the split the serial core uses, so the
+// per-env state after this phase still matches the serial loot phase byte for
+// byte.  What is left is per-item and independent: each slot integrates from its
+// own arc state and the attractor the callback pass left (the player root for a
+// player gold, itself for a pet- or mob-owned one), reads only frame constants,
+// and draws nothing -- so a plain strided loop over the slots is exact, with no
+// commit order and no serial fallback.
 // ===========================================================================
 BT_HD static inline void btg_loot_serial_materials(BtState* s) {
     float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-    float attract = bt_scalar_attract_radius(s);
-    float attract2 = attract * attract;
     for (int m = 0; m < BT_MAX_MAT; m++) {
         if (!s->matalive[m]) continue;
-        if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;
-        float dx = ax - s->matx[m], dy = ay - s->maty[m];
-        float d2 = dx * dx + dy * dy;
-        if (s->mat_mob[m] >= 0) {
-            int om = (int)s->mat_mob[m];
-            if (!s->ealive[om] || s->eneutral[om]) {
-                s->mat_mob[m] = -1;
-                s->mat_attr[m] = 0;
-                s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
-            } else if (d2 <= attract2) {
-                float mdx = s->ex[om] - s->matx[m], mdy = s->ey[om] - s->maty[m];
-                if (d2 < mdx * mdx + mdy * mdy) {
-                    s->mat_mob[m] = -1;
-                    s->mat_attr[m] = 0;
-                }
-            }
-        }
-        if (s->mat_mob[m] >= 0) continue;
-        if (s->mat_home[m] || d2 <= attract2) s->mat_attr[m] = 1;
+        if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;   /* a pet owns it */
+        if (s->mat_mob[m] >= 0) continue;                         /* a mob owns it */
         (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m], &s->mat_attr[m],
                                 0, ax, ay, BT_DT);
-        if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;
-        if (s->mat_attr[m] != 0 && s->mat_attr[m] != 1) continue;
-        float pdx = s->px - s->matx[m], pdy = (s->py + BT_PICKUP_Y) - s->maty[m];
-        if (pdx * pdx + pdy * pdy > BT_PICKUP_R * BT_PICKUP_R) continue;
-        int val = bt_scalar_gold_pickup(s, (int)s->matval[m]);
-        bt_drain_death_events(s);
-        s->materials += (float)val;
-        bt_progress_add_xp(s, (float)val);
-        s->matalive[m] = 0;
-        s->matcount--;
-        s->mat_attr[m] = 0;
-        s->mat_by[m] = 0;
-        s->mat_home[m] = 0;
     }
 }
 
 BT_HD static inline void btg_loot_serial_consumables(BtState* s) {
+    float ax = s->px, ay = s->py + BT_ATTRACT_Y;
     for (int i = 0; i < BT_MAX_CONS; i++) {
         if (!s->conalive[i]) continue;
-        float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-        float dx = ax - s->conx[i], dy = ay - s->cony[i];
-        float d2 = dx * dx + dy * dy;
-        float attract = bt_scalar_attract_radius(s);
-        if (s->hp < s->max_hp && d2 <= attract * attract) s->con_attr[i] = 1;
         (void)bt_loot_item_step(&s->conx[i], &s->cony[i], s->con_arc[i], &s->con_attr[i],
                                 0, ax, ay, BT_DT);
         s->conspd[i] = s->con_arc[i][BT_LOOT_ARC_SPEED];
-        if (s->con_arc[i][BT_LOOT_ARC_MON] == 0.0f) continue;
-        if (s->con_attr[i] != 0 && s->con_attr[i] != 1) continue;
-        float pdx = s->px - s->conx[i], pdy = (s->py + BT_PICKUP_Y) - s->cony[i];
-        if (pdx * pdx + pdy * pdy < BT_PICKUP_R * BT_PICKUP_R) {
-            bt_loot_consumable_take(s, i);
-        }
     }
 }
 
-// per-env material loop: guarded parallel motion + ordered pickup commit.
+// per-env material motion: each slot is independent, so no ordered commit.
 __device__ void btg_loot_materials(BtState* s, int mem, BtgShared* sh) {
     float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-    float attract = bt_scalar_attract_radius(s);
-    float attract2 = attract * attract;
-
-    int probe_pick = 0, probe_mob = 0;
+    (void)sh;
     BTF_FOR(m, BT_MAX_MAT, mem, 32) {
         if (!s->matalive[m]) continue;
         if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;
-        if (s->mat_mob[m] >= 0) {
-            probe_mob = 1;
-            int om = (int)s->mat_mob[m];
-            if (s->ealive[om] && !s->eneutral[om]) continue;   /* mob owns it this frame */
-        }
-        float dx = ax - s->matx[m], dy = ay - s->maty[m];
-        if (s->mat_home[m] || dx * dx + dy * dy <= attract2) probe_pick = 1;
-    }
-    btf_group_sync(32);
-    int any_pick = 0, any_mob = 0;
-#if defined(__CUDA_ARCH__)
-    any_pick = __any_sync(0xffffffffu, probe_pick);
-    any_mob  = __any_sync(0xffffffffu, probe_mob);
-#else
-    any_pick = probe_pick; any_mob = probe_mob;
-#endif
-    if (any_pick && any_mob) {
-        if (mem == 0) btg_loot_serial_materials(s);
-        btf_group_sync(32);
-        return;
-    }
-
-    unsigned char* pick = sh->flags;
-    unsigned char* alive0 = (unsigned char*)sh->list;   /* 256 bytes >= BT_MAX_MAT */
-    BTF_FOR(m, BT_MAX_MAT, mem, 32) {
-        pick[m] = 0; alive0[m] = 0;
-        if (!s->matalive[m]) continue;
-        alive0[m] = 1;
-        if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;
-        float dx = ax - s->matx[m], dy = ay - s->maty[m];
-        float d2 = dx * dx + dy * dy;
-        if (s->mat_mob[m] >= 0) {
-            int om = (int)s->mat_mob[m];
-            if (!s->ealive[om] || s->eneutral[om]) {
-                s->mat_mob[m] = -1;
-                s->mat_attr[m] = 0;
-                s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
-            } else if (d2 <= attract2) {
-                float mdx = s->ex[om] - s->matx[m], mdy = s->ey[om] - s->maty[m];
-                if (d2 < mdx * mdx + mdy * mdy) {
-                    s->mat_mob[m] = -1;
-                    s->mat_attr[m] = 0;
-                }
-            }
-        }
         if (s->mat_mob[m] >= 0) continue;
-        if (s->mat_home[m] || d2 <= attract2) s->mat_attr[m] = 1;
         (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m], &s->mat_attr[m],
                                 0, ax, ay, BT_DT);
-        if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;
-        if (s->mat_attr[m] != 0 && s->mat_attr[m] != 1) continue;
-        float pdx = s->px - s->matx[m], pdy = (s->py + BT_PICKUP_Y) - s->maty[m];
-        if (pdx * pdx + pdy * pdy > BT_PICKUP_R * BT_PICKUP_R) continue;
-        pick[m] = 1;
-    }
-    btf_group_sync(32);
-
-    if (mem == 0) {
-        for (int m = 0; m < BT_MAX_MAT; m++) {
-            if (!s->matalive[m]) continue;
-            if (!alive0[m]) {
-                /* a drain spawned this slot after the parallel pass: the serial
-                 * loop reaches it now, so run its whole body inline. */
-                if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;
-                float dx = ax - s->matx[m], dy = ay - s->maty[m];
-                float d2 = dx * dx + dy * dy;
-                if (s->mat_mob[m] >= 0) {
-                    int om = (int)s->mat_mob[m];
-                    if (!s->ealive[om] || s->eneutral[om]) {
-                        s->mat_mob[m] = -1;
-                        s->mat_attr[m] = 0;
-                        s->mat_arc[m][BT_LOOT_ARC_SPEED] = BT_LOOT_ITEM_ATTRACT_SPEED;
-                    } else if (d2 <= attract2) {
-                        float mdx = s->ex[om] - s->matx[m], mdy = s->ey[om] - s->maty[m];
-                        if (d2 < mdx * mdx + mdy * mdy) {
-                            s->mat_mob[m] = -1;
-                            s->mat_attr[m] = 0;
-                        }
-                    }
-                }
-                if (s->mat_mob[m] >= 0) continue;
-                if (s->mat_home[m] || d2 <= attract2) s->mat_attr[m] = 1;
-                (void)bt_loot_item_step(&s->matx[m], &s->maty[m], s->mat_arc[m],
-                                        &s->mat_attr[m], 0, ax, ay, BT_DT);
-                if (s->mat_arc[m][BT_LOOT_ARC_MON] == 0.0f) continue;
-                if (s->mat_attr[m] != 0 && s->mat_attr[m] != 1) continue;
-                float pdx = s->px - s->matx[m], pdy = (s->py + BT_PICKUP_Y) - s->maty[m];
-                if (pdx * pdx + pdy * pdy > BT_PICKUP_R * BT_PICKUP_R) continue;
-            } else {
-                if (s->mat_by[m] != 0 || s->mat_attr[m] == 2) continue;
-                if (s->mat_mob[m] >= 0) continue;
-                if (!pick[m]) continue;
-            }
-            int val = bt_scalar_gold_pickup(s, (int)s->matval[m]);
-            bt_drain_death_events(s);
-            s->materials += (float)val;
-            bt_progress_add_xp(s, (float)val);
-            s->matalive[m] = 0;
-            s->matcount--;
-            s->mat_attr[m] = 0;
-            s->mat_by[m] = 0;
-            s->mat_home[m] = 0;
-        }
     }
     btf_group_sync(32);
 }
 
-// per-env consumable loop: parallel motion only when full HP (no hp coupling).
+// per-env consumable motion: item.gd's attract step reads nothing but the item's
+// own slots and the player root, so it is independent of hp and of every other
+// slot.
 __device__ void btg_loot_consumables(BtState* s, int mem, BtgShared* sh) {
-    if (s->hp < s->max_hp) {
-        if (mem == 0) btg_loot_serial_consumables(s);
-        btf_group_sync(32);
-        return;
-    }
     float ax = s->px, ay = s->py + BT_ATTRACT_Y;
-    unsigned char* pick = sh->flags;
+    (void)sh;
     BTF_FOR(i, BT_MAX_CONS, mem, 32) {
-        pick[i] = 0;
         if (!s->conalive[i]) continue;
-        /* hp >= max_hp: the attract claim `hp < max_hp && ...` is false for every
-         * consumable and no take lowers hp, so con_attr is left untouched. */
         (void)bt_loot_item_step(&s->conx[i], &s->cony[i], s->con_arc[i], &s->con_attr[i],
                                 0, ax, ay, BT_DT);
         s->conspd[i] = s->con_arc[i][BT_LOOT_ARC_SPEED];
-        if (s->con_arc[i][BT_LOOT_ARC_MON] == 0.0f) continue;
-        if (s->con_attr[i] != 0 && s->con_attr[i] != 1) continue;
-        float pdx = s->px - s->conx[i], pdy = (s->py + BT_PICKUP_Y) - s->cony[i];
-        if (pdx * pdx + pdy * pdy < BT_PICKUP_R * BT_PICKUP_R) pick[i] = 1;
-    }
-    btf_group_sync(32);
-    if (mem == 0) {
-        for (int i = 0; i < BT_MAX_CONS; i++) {
-            if (!s->conalive[i] || !pick[i]) continue;
-            bt_loot_consumable_take(s, i);
-        }
     }
     btf_group_sync(32);
 }

@@ -1035,16 +1035,31 @@ BT_HD static void bt_wproj_enqueue_hit(BT_DEVICE BtState* s, int i, int j) {
     s->hitq.b_uid[q] = bt_wproj_eid(s, j);
 }
 
-BT_HD static int bt_wproj_step_hint(BT_DEVICE BtState* s, BT_THREAD float* reward,
-                                    const int* first_hit) {
-    if (s->player_lifesteal_cd > 0.0f) {
-        s->player_lifesteal_cd -= BT_DT;
-        if (s->player_lifesteal_cd < 0.0f) s->player_lifesteal_cd = 0.0f;
-    }
-    /* default weaponless Bull: no live shot -> no per-slot scan at all. */
-    if (s->wproj.n_live == 0u && s->hitq.n == 0u) return 0;
+/* THE ENGINE'S MESSAGE FLUSH (scene_tree.cpp:603-609 MessageQueue::flush;
+ * main.cpp:2394 SceneTree::iteration) for the player-shot -> enemy pairs the
+ * previous frame's step reported.  bt_core_step calls it at the frame entry,
+ * AFTER the item-callback pass and the burning tick and AFTER the spawner's
+ * drain (all of which are node phases of the frame whose walk queued these
+ * deferrals), and BEFORE bt_birth_flush, because the flush serves its read
+ * buffer in PUSH order: the area-hit handlers were pushed first (query-flush
+ * delivery precedes every _physics_process), the births during the walk
+ * (call_deferred("birth")), and the die() bodies each handler queues land in the
+ * write buffer -- so
+ *     every area hit  ->  the birth boundary  ->  every die() body.
+ *
+ * rng-diag proof (seed-1 policy capture, physics frame 133 -- the frame that
+ * spiked instance 27253's init draws): the global stream there decodes as 3
+ * Array::shuffle words (the spawner's drain), then the lethal hit's take_damage
+ * draws (randf crit, Array::pick_random hurt sound, randf one-shot), then that
+ * newborn's `_idle_playback_speed` rand_range (randd 0.334855485 -> 1.669711,
+ * the value its own diag row reports) and `_speed_rand_value` rand_range
+ * (-> -10), then the die() body's loot draws (randf, randf, pick_random, plus
+ * spawn_gold's four rand_range).  Resolving the hit group after the birth gave
+ * the newborn the idle word as its speed jitter: -16 instead of -10, speed 234
+ * instead of 240, while every per-frame draw COUNT still matched. */
+BT_HD static int bt_wproj_flush_hits(BT_DEVICE BtState* s, BT_THREAD float* reward) {
+    if (s->hitq.n == 0u) return 0;
     int killed_total = 0;
-
     /* (0) THE ENGINE'S MESSAGE FLUSH.  Every pair the previous frame's
      * Physics2DServer::step reported resolves here, in report order: the
      * victim's handler is deferred (unit.gd:610-611) and runs at this frame's
@@ -1098,6 +1113,24 @@ BT_HD static int bt_wproj_step_hint(BT_DEVICE BtState* s, BT_THREAD float* rewar
         s->hitq.b_uid[d] = s->hitq.b_uid[q];
     }
     s->hitq.n = (unsigned short)((int)s->hitq.n - qn);
+    return killed_total;
+}
+
+BT_HD static int bt_wproj_step_hint(BT_DEVICE BtState* s, BT_THREAD float* reward,
+                                    const int* first_hit) {
+    /* Area handlers are deferred until after the node movement/AI walk.
+     * Applying them before that walk would feed this hit's knockback into
+     * the command velocity cached on the death frame. */
+    int killed_total = bt_wproj_flush_hits(s, reward);
+    if (s->player_lifesteal_cd > 0.0f) {
+        s->player_lifesteal_cd -= BT_DT;
+        if (s->player_lifesteal_cd < 0.0f) s->player_lifesteal_cd = 0.0f;
+    }
+    /* default weaponless Bull: no live shot -> no per-slot scan at all. */
+    if (s->wproj.n_live == 0u) return killed_total;
+
+    /* The deferred prefix was resolved above; this pass reports new pairs
+     * for the next frame without applying their damage immediately. */
 
     for (int i = 0; i < (int)s->wproj.used; i++) {
         BT_DEVICE BtWProj* p = &s->wproj.p[i];

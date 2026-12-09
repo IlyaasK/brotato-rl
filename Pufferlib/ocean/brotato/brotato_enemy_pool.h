@@ -36,6 +36,15 @@
  *   the array is dimensioned BT_MAX_KIND_INIT_OPS, the widest program). A REUSE
  *   acquire returns the same id later, so those values are still there.
  *
+ *   Contract additions from the source's NODE state, which the pool owns with
+ *   the identity: pool_val rows (per-instance init values) and
+ *   pool_lastvx/pool_lastvy, the Unit._integrate_forces_velocity the node still
+ *   carried when free_entity()/add_node_to_pool removed it.  The caller writes
+ *   the latter at the end of the death-animation window (bt_enemy_dying_step)
+ *   and seeds the slot's commanded velocity from it on a reuse, so the
+ *   respawn's first physics step integrates the previous life's leftover
+ *   velocity exactly like the reused scene node.
+ *
  *   Call with non-neutral Enemy kinds only. Neutral scenes use another domain
  *   (the caller keeps e_instance[slot] = BT_POOL_NO_INST and emits no instance
  *   state). The pool itself never branches on `fresh`; the caller does:
@@ -85,7 +94,14 @@ BT_HD static void bt_enemy_pool_reset(BT_DEVICE BtState* s) {
         s->pool_dly_head[r] = (unsigned short)BT_POOL_NO_INST;
         s->pool_dly_tail[r] = (unsigned short)BT_POOL_NO_INST;
     }
-    for (int i = 0; i < BT_MAX; i++) s->e_instance[i] = (unsigned short)BT_POOL_NO_INST;
+    for (int i = 0; i < BT_MAX; i++) {
+        s->e_instance[i] = (unsigned short)BT_POOL_NO_INST;
+        s->e_dead_inst[i] = (unsigned short)BT_POOL_NO_INST;
+    }
+    for (int i = 0; i < BT_POOL_ID_CAP; i++) {
+        s->pool_lastvx[i] = 0.0f;
+        s->pool_lastvy[i] = 0.0f;
+    }
     s->pool_alloc = 0;
     s->pool_mv_state_n = 0;
     s->pool_np_free = (unsigned short)BT_POOL_NO_INST;

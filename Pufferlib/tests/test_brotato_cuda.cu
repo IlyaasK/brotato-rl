@@ -7,7 +7,7 @@
 //     --diag-suppress=2361 --diag-suppress=111 --diag-suppress=128 \
 //     -I. -Isrc -Iocean/brotato -Ivendor -Iraylib-5.5_linux_amd64/include \
 //     tests/test_brotato_cuda.cu raylib-5.5_linux_amd64/lib/libraylib.a \
-//     -lm -pthread -lGL -o /tmp/test_brotato_cuda
+//     -lm -Xcompiler=-pthread -lGL -o /tmp/test_brotato_cuda
 //   /tmp/test_brotato_cuda
 //
 // COMPILE TIME: this TU is the slowest build in the tree, because it has to

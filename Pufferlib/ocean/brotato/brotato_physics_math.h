@@ -138,6 +138,25 @@
 #endif
 #endif
 
+/* FP64 availability for the device passes (brotato_rng.h's BT_RNG_HAS_F64 is
+ * the RNG's spelling of the same test).  MSL has no FP64, so device code that
+ * must reproduce an engine expression the engine itself evaluates in binary64
+ * (Godot's `real_t` is float, but its GDScript operands and its libm calls are
+ * double) can only do so where FP64 exists.  This guards the binary64 forms;
+ * the float32 fallback is the documented Metal approximation.
+ *
+ * The definition lives HERE rather than in brotato_core.h because its first
+ * consumer is a BtState field WIDTH (brotato_state.h's bt_decay_t edecay): the
+ * struct picks one width per translation unit, and the Metal backend's host
+ * translation unit (brotato_metal.h, for sizeof(BtState) and the kernel/host
+ * layout probe in brotato_metal.mm) is plain clang, so it defines BT_METAL
+ * exactly like the MSL source does and both views agree. */
+#if defined(__METAL_VERSION__) || defined(BT_METAL)
+#define BT_HAS_F64 0
+#else
+#define BT_HAS_F64 1
+#endif
+
 /* Minimal 2D vector.  Predefine BT_VEC2_DEFINED in the core to reuse the
  * core's own struct (it must then provide the same by-value layout). */
 #ifndef BT_VEC2_DEFINED
@@ -290,20 +309,94 @@ BT_HD static inline int bt_circle_overlap_offset(BtVec2 a_root, BtVec2 a_offset,
 }
 
 /* ------------------------------------------------------------------ */
+/* decaying_bonus_speed: a GDScript Variant, i.e. a binary64 accumulator */
+/* ------------------------------------------------------------------ */
+
+/* unit.gd:38 declares `var decaying_bonus_speed := 0.0`; every operand it meets
+ * arrives as a GDScript Variant, so the engine keeps it in BINARY64:
+ *
+ *   unit.gd:158-161  the per-frame decay `60 * delta` (and `* 5`), delta being
+ *                    the float32 frame time widened to double;
+ *   unit.gd:734-739  add_decaying_speed's thresholds -(speed * 0.7),
+ *                    -(speed * 0.45) and its clamp -speed * 0.9;
+ *   unit.gd:222-223  get_move_speed() = max(0.0, speed + bonus_speed +
+ *                    decaying_bonus_speed), narrowed to binary32 only where it
+ *                    multiplies the float32 Vector2 (core/math/vector2.h:206-208
+ *                    takes a `real_t`) -- bt_move_input below is that point.
+ *
+ * The increments decide the outcome: Godot's `--fixed-fps 60` delta is the
+ * float32 0.01666666753590107 (see brotato_enemy_hit_effects.h:57-60 and
+ * brotato_state.h's BT_DT), NOT an exact 1/60, so the negative branch adds
+ * 60 * 0.01666666753590107 * 5 = 5.000000260770321 per tick, not 5.  A float32
+ * accumulator (or an exact-5.0 step against one) drifts ~1e-5 within forty
+ * ticks, which is the measured one-ulp command-velocity difference at seed 3
+ * tick 293 and the position differences at seeds 1/2 (migration/HANDOFF.md).
+ *
+ * bt_decay_t is the accumulator's type and the type of every expression built
+ * on it: binary64 where the target has FP64, and the documented binary32
+ * approximation on Metal (BT_HAS_F64 == 0), where the steps collapse to the
+ * previous exact 1.0f / 5.0f and the field is half the width. */
+#if BT_HAS_F64
+typedef double bt_decay_t;
+#else
+typedef float bt_decay_t;
+#endif
+
+/* Godot's Timer holds `double time_left` (scene/main/timer.h:45) and its internal physics
+ * notification subtracts the FLOAT32 physics delta (timer.cpp:65-78), so the wave clock is a
+ * BINARY64 accumulator advanced by a float32 step -- the same shape as bt_decay_t above and
+ * tracked here for the same reason.  The observable proof is the wave-time observation
+ * `time_left / wave_duration` (bridge rl_obs.gd:1193-1200 divides two GDScript doubles and
+ * narrows once): a float32 accumulator drifted 3.7e-7 at tick 0 to 7.3e-6 at tick 600 of the
+ * retail Demon replay (~1.2e-8/tick) while the engine's stayed exact.  On Metal (BT_HAS_F64 ==
+ * 0) the float32 form is the documented approximation. */
+#if BT_HAS_F64
+typedef double bt_clock_t;
+#else
+typedef float bt_clock_t;
+#endif
+
+/* The frame-time delta, repeated from brotato_state.h's BT_DT (this header
+ * cannot include that one). */
+#define BT_DECAY_DT (1.0f / 60.0f)
+
+/* unit.gd:159/161 with the source's left-to-right association:
+ * 60 * (double)delta = 1.0000000521540642, that * 5 = 5.000000260770321. */
+#if BT_HAS_F64
+#define BT_DECAY_STEP_POS (60.0 * (double)BT_DECAY_DT)
+#define BT_DECAY_STEP_NEG ((60.0 * (double)BT_DECAY_DT) * 5.0)
+#else
+/* Metal: f32(60 * f32(1/60)) == 1.0f and x5 == 5.0f. */
+#define BT_DECAY_STEP_POS 1.0f
+#define BT_DECAY_STEP_NEG 5.0f
+#endif
+
+/* Math::max/min on the accumulator (the source's max/min with a 0.0 bound);
+ * bt_maxf/bt_minf would narrow a binary64 accumulator back to float32. */
+BT_HD static inline bt_decay_t bt_decay_maxf(bt_decay_t a, bt_decay_t b) { return a > b ? a : b; }
+BT_HD static inline bt_decay_t bt_decay_minf(bt_decay_t a, bt_decay_t b) { return a < b ? a : b; }
+
+/* ------------------------------------------------------------------ */
 /* movement normalization and speed                                    */
 /* ------------------------------------------------------------------ */
 
-/* get_move_speed: max(0, speed + bonus_speed + decaying_bonus_speed). */
-BT_HD static inline float bt_move_speed(float speed, float bonus_speed, float decaying_bonus_speed) {
-    return bt_maxf(0.0f, speed + bonus_speed + decaying_bonus_speed);
+/* get_move_speed: max(0, speed + bonus_speed + decaying_bonus_speed).  The sum
+ * is formed in the accumulator's precision (binary64 on CPU/CUDA) and is
+ * narrowed once, by the caller, at the Vector2 multiply -- see bt_move_input. */
+BT_HD static inline bt_decay_t bt_move_speed(float speed, float bonus_speed,
+                                             bt_decay_t decaying_bonus_speed) {
+    bt_decay_t sum = (bt_decay_t)speed + (bt_decay_t)bonus_speed + decaying_bonus_speed;
+    return bt_decay_maxf(sum, (bt_decay_t)0.0);
 }
 
 /* get_move_input: movement.normalized() * get_move_speed().  A zero movement
- * vector yields zero (the speed is not applied to a directionless input). */
+ * vector yields zero (the speed is not applied to a directionless input).
+ * Vector2::operator*(real_t) takes a float, so the binary64 sum is narrowed
+ * HERE, exactly where the source's does. */
 BT_HD static inline BtVec2 bt_move_input(BtVec2 movement, float speed, float bonus_speed,
-                                         float decaying_bonus_speed) {
+                                         bt_decay_t decaying_bonus_speed) {
     return bt_v2mul(bt_v2normalized(movement),
-                    bt_move_speed(speed, bonus_speed, decaying_bonus_speed));
+                    (float)bt_move_speed(speed, bonus_speed, decaying_bonus_speed));
 }
 
 /* ------------------------------------------------------------------ */
@@ -379,7 +472,7 @@ BT_HD static inline BtKnockbackTick bt_knockback_advance(BtVec2 stored, float re
  * parameter is BT_THREAD (empty on host/CUDA, `thread` in MSL; an unqualified
  * pointer parameter is a hard error in MSL, it does NOT default). */
 BT_HD static inline BtVec2 bt_next_velocity(BtVec2 movement, float speed, float bonus_speed,
-                                            float decaying_bonus_speed, float resistance,
+                                            bt_decay_t decaying_bonus_speed, float resistance,
                                             BtVec2 stored_knockback, BT_THREAD BtVec2 *out_stored_knockback) {
     BtKnockbackTick tick = bt_knockback_advance(stored_knockback, resistance);
     if (out_stored_knockback != 0) {
@@ -458,29 +551,48 @@ BT_HD static inline float bt_pull_knockback_amount(float base_amount,
 
 /* add_decaying_speed (unit.gd:730-741).  `value` is an int because GDScript
  * converts the float argument at the typed-parameter boundary (use
- * bt_add_decaying_speed_amt to get that truncation).  Returns the new
- * decaying_bonus_speed; the `emit_signal` side effect is signalling only.
+ * bt_add_decaying_speed_amt to get that truncation).  Takes and returns the
+ * accumulator, which is a Variant in the engine (unit.gd:38, binary64 -- see
+ * bt_decay_t above); the `emit_signal` side effect is signalling only.
  *
  *   - above -0.7 * speed: no change at all
  *   - above -0.45 * speed: value /= 20 (integer division, truncation to zero)
- *   - clamped so it can never push decaying_bonus_speed below -0.9 * speed */
-BT_HD static inline float bt_add_decaying_speed(int value, float current_speed,
-                                                float decaying_bonus_speed) {
+ *   - clamped so it can never push decaying_bonus_speed below -0.9 * speed
+ *
+ * The three thresholds are BINARY64 products of the Variant speed and the
+ * source's double literals: at speed 254 they sit ~1e-5 away from their float32
+ * rounding, which is precisely the offset the old float32 form applied to the
+ * existing accumulator.  `max(value, -speed * 0.9) as int` truncates toward
+ * zero after the comparison, and the integer operand stays exact. */
+BT_HD static inline bt_decay_t bt_add_decaying_speed(int value, float current_speed,
+                                                     bt_decay_t decaying_bonus_speed) {
+#if BT_HAS_F64
+    if (decaying_bonus_speed < -(current_speed * 0.7)) {
+        return decaying_bonus_speed;
+    }
+    if (decaying_bonus_speed < -(current_speed * 0.45)) {
+        value /= 20;
+    }
+    bt_decay_t limit = -(current_speed * 0.9);
+#else
     if (decaying_bonus_speed < -(current_speed * 0.7f)) {
         return decaying_bonus_speed;
     }
     if (decaying_bonus_speed < -(current_speed * 0.45f)) {
         value /= 20;
     }
-    float limit = -current_speed * 0.9f;
-    float clamped = ((float)value > limit) ? (float)value : limit;
-    return decaying_bonus_speed + (float)bt_float_to_int(clamped);
+    bt_decay_t limit = -(current_speed * 0.9f);
+#endif
+    if ((bt_decay_t)value > limit) {
+        return decaying_bonus_speed + (bt_decay_t)value;
+    }
+    return decaying_bonus_speed + (bt_decay_t)(int)limit;
 }
 
 /* add_decaying_speed called with the float pull amount: the float is truncated
  * toward zero before entering the integer body. */
-BT_HD static inline float bt_add_decaying_speed_amt(float value, float current_speed,
-                                                    float decaying_bonus_speed) {
+BT_HD static inline bt_decay_t bt_add_decaying_speed_amt(float value, float current_speed,
+                                                         bt_decay_t decaying_bonus_speed) {
     return bt_add_decaying_speed(bt_float_to_int(value), current_speed, decaying_bonus_speed);
 }
 

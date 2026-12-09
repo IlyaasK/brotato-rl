@@ -23,7 +23,7 @@ void bt_fixture_player_step(float x, float y) {
     BtPhysMotionResult result;
     int collided = bt_phys_test_body_motion(&world, &player, bt_v2mul(velocity,1.0f/60.0f),0.08f,&result);
     player.pos = bt_v2add(player.pos,result.motion);
-    if (collided) {
+    if (bt_phys_test_motion_colliding(&result, collided)) {
         velocity = bt_v2sub(velocity,bt_v2mul(result.collision_normal,bt_v2dot(velocity,result.collision_normal)));
         bt_phys_test_body_motion(&world,&player,bt_v2mul(velocity,1.0f/60.0f),0.08f,&result);
         player.pos = bt_v2add(player.pos,result.motion);

@@ -45,5 +45,7 @@ nice -n 19 "$EMCC_BIN" \
     --shell-file ocean/brotato_fast/web_shell.html \
     "${PRELOAD_ARGS[@]}"
 
+sed -i 's/src="game\.js"/src="game.js?v=20261208c"/g' "$OUT_DIR/game.html"
+
 ls -lh "$OUT_DIR"/game.*
 echo "Built Brotato Fast WebAssembly demo -> $OUT_DIR/game.html"

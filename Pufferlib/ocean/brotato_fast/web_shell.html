@@ -103,6 +103,9 @@
 
     var Module = {
       canvas: canvasEl,
+      locateFile: function(path, prefix) {
+        return (prefix || '') + path + '?v=20261208c';
+      },
       setStatus: function(text) {
         if (!text) {
           barEl.style.width = '100%';

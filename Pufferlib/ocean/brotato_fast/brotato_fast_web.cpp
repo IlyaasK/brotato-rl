@@ -183,6 +183,7 @@ struct WebApp {
     float anim_clock = 0.0f;
     float cam_x = BT_ARENA_W * 0.5f;
     float cam_y = BT_ARENA_H * 0.5f;
+    float cam_zoom = 0.66f;
 
     float e_hit_flash[BTF_POOL_ENEMIES] = {};
     float wpn_recoil[BT_SLOTS] = {};
@@ -330,7 +331,10 @@ static Texture2D load_tex_opt(const char* rel) {
         snprintf(path, sizeof(path), "%s/%s", r, rel);
         if (FileExists(path)) {
             Texture2D t = LoadTexture(path);
-            if (t.id > 0) SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
+            if (t.id > 0) {
+                SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
+                SetTextureWrap(t, TEXTURE_WRAP_CLAMP);
+            }
             return t;
         }
     }
@@ -671,6 +675,7 @@ static void start_scenario(WebApp& app, int target_wave) {
     app.death_banner_t = 0.0f;
     app.cam_x = app.s.px;
     app.cam_y = app.s.py;
+    app.cam_zoom = 0.66f;
     snapshot_kinematics(app.s, app.prev);
     app.feed.clear();
 
@@ -1103,23 +1108,76 @@ static void render_combat_arena(WebApp& app, float alpha) {
     float ipx = same_wave ? (pk.px + (s.px - pk.px) * alpha) : s.px;
     float ipy = same_wave ? (pk.py + (s.py - pk.py) * alpha) : s.py;
 
-    /* Smooth retail camera follow or full-arena tactical zoom */
-    float zoom = app.cam_follow ? 0.80f : std::min((float)WIN_W / (BT_ARENA_W + 96.0f), (float)WIN_H / (BT_ARENA_H + 80.0f));
+    /* Gather live & spawning Bosses / Elites for camera framing + retail top Boss HP bar */
+    struct BossEntry {
+        int slot;
+        unsigned short kind;
+        bool is_boss;
+        float wx, wy;
+        float hp, max_hp;
+    };
+    BossEntry bosses[8];
+    int n_bosses = 0;
+    float boss_cx = 0.0f, boss_cy = 0.0f;
+    for (int i = 0; i < (int)s.enemy_used; i++) {
+        unsigned char fl = s.eflags[i];
+        if ((fl & BTF_EF_ALIVE) == 0 || (fl & (BTF_EF_BOSS | BTF_EF_ELITE)) == 0) continue;
+        float wx = (same_wave && pk.ealive[i]) ? (pk.ex[i] + (s.ex[i] - pk.ex[i]) * alpha) : s.ex[i];
+        float wy = (same_wave && pk.ealive[i]) ? (pk.ey[i] + (s.ey[i] - pk.ey[i]) * alpha) : s.ey[i];
+        boss_cx += wx;
+        boss_cy += wy;
+        if (n_bosses < 8) {
+            bosses[n_bosses++] = {
+                i,
+                (unsigned short)(s.ekind[i] < BT_NKINDS ? s.ekind[i] : 24),
+                (fl & BTF_EF_BOSS) != 0,
+                wx, wy,
+                s.ehp[i], s.emax_hp[i]
+            };
+        }
+    }
+    int n_boss_births = 0;
+    float min_boss_birth_t = 999.0f;
+    for (int i = 0; i < (int)s.birth_used; i++) {
+        if (s.btimer[i] > 0.0f && (s.bflags[i] & (BTF_EF_BOSS | BTF_EF_ELITE))) {
+            n_boss_births++;
+            if (s.btimer[i] < min_boss_birth_t) min_boss_birth_t = s.btimer[i];
+        }
+    }
+
+    /* Retail 1080p-equivalent follow camera (widens to 0.60x & biases toward Boss/Elite!) */
+    float target_zoom = app.cam_follow
+        ? ((n_bosses > 0 || n_boss_births > 0 || s.wave_has_boss || s.wave_has_elite) ? 0.60f : 0.66f)
+        : 0.415f;
+    app.cam_zoom += (target_zoom - app.cam_zoom) * 0.14f;
+    float zoom = app.cam_zoom;
+
     if (app.cam_follow) {
-        app.cam_x += (ipx - app.cam_x) * 0.14f;
-        app.cam_y += (ipy - app.cam_y) * 0.14f;
+        float tx = ipx, ty = ipy;
+        if (n_bosses > 0) {
+            float bx = boss_cx / (float)n_bosses;
+            float by = boss_cy / (float)n_bosses;
+            tx += btf_clampf((bx - ipx) * 0.28f, -280.0f, 280.0f);
+            ty += btf_clampf((by - ipy) * 0.28f, -240.0f, 240.0f);
+        }
+        app.cam_x += (tx - app.cam_x) * 0.14f;
+        app.cam_y += (ty - app.cam_y) * 0.14f;
         float half_vw = (WIN_W * 0.5f) / zoom;
         float half_vh = (WIN_H * 0.5f) / zoom;
-        float pad = 80.0f;
-        if (BT_ARENA_W + 2 * pad > 2 * half_vw)
-            app.cam_x = btf_clampf(app.cam_x, half_vw - pad, BT_ARENA_W + pad - half_vw);
-        else app.cam_x = BT_ARENA_W * 0.5f;
-        if (BT_ARENA_H + 2 * pad > 2 * half_vh)
-            app.cam_y = btf_clampf(app.cam_y, half_vh - pad, BT_ARENA_H + pad - half_vh);
-        else app.cam_y = BT_ARENA_H * 0.5f;
+        float pad_x = 90.0f;
+        float pad_top = 240.0f; /* keeps top arena wall below top-left Vitals & top-right AI Brain HUD! */
+        float pad_bot = 120.0f;
+        if (BT_ARENA_W + 2.0f * pad_x > 2.0f * half_vw)
+            app.cam_x = btf_clampf(app.cam_x, half_vw - pad_x, BT_ARENA_W + pad_x - half_vw);
+        else
+            app.cam_x = BT_ARENA_W * 0.5f;
+        if (BT_ARENA_H + pad_top + pad_bot > 2.0f * half_vh)
+            app.cam_y = btf_clampf(app.cam_y, half_vh - pad_top, BT_ARENA_H + pad_bot - half_vh);
+        else
+            app.cam_y = (BT_ARENA_H + pad_bot - pad_top) * 0.5f;
     } else {
-        app.cam_x = BT_ARENA_W * 0.5f;
-        app.cam_y = BT_ARENA_H * 0.5f;
+        app.cam_x = BT_ARENA_W * 0.5f + 36.0f;
+        app.cam_y = BT_ARENA_H * 0.5f - 52.0f;
     }
 
     auto to_sx = [&](float wx) { return WIN_W * 0.5f + (wx - app.cam_x) * zoom; };
@@ -1173,15 +1231,26 @@ static void render_combat_arena(WebApp& app, float alpha) {
     for (int i = 0; i < (int)s.birth_used; i++) {
         if (s.btimer[i] <= 0.0f) continue;
         float bx = to_sx(s.bx[i]), by = to_sy(s.by[i]);
+        bool eb_birth = (s.bflags[i] & (BTF_EF_BOSS | BTF_EF_ELITE)) != 0;
         float urg = btf_clampf(1.0f - s.btimer[i] / BT_BIRTH_FRAMES, 0.1f, 1.0f);
-        float pulse = 0.22f + 0.07f * std::sin(app.anim_clock * 18.0f + i);
-        unsigned char al = (unsigned char)(115 + 135 * urg);
+        float base_p = eb_birth ? 0.48f : 0.22f;
+        float pulse = base_p + (eb_birth ? 0.12f : 0.07f) * std::sin(app.anim_clock * 18.0f + i);
+        unsigned char al = (unsigned char)(eb_birth ? (185 + 70 * urg) : (115 + 135 * urg));
+        if (eb_birth) {
+            DrawRing((Vector2){bx, by}, 34.0f * zoom, 42.0f * zoom, 0, 360, 28,
+                     (s.bflags[i] & BTF_EF_BOSS) ? (Color){255, 70, 85, 210} : (Color){255, 165, 55, 210});
+        }
         if (a.birth.id > 0) {
-            draw_spr(a.birth, bx, by, zoom * pulse, 0.0f, false, (Color){255, 95, 95, al});
+            Color bc = eb_birth ? (Color){255, 210, 90, al} : (Color){255, 95, 95, al};
+            draw_spr(a.birth, bx, by, zoom * pulse, 0.0f, false, bc);
         } else {
-            float r = 14.0f * zoom;
-            DrawLineEx((Vector2){bx - r, by - r}, (Vector2){bx + r, by + r}, 3.5f, (Color){255, 75, 75, al});
-            DrawLineEx((Vector2){bx - r, by + r}, (Vector2){bx + r, by - r}, 3.5f, (Color){255, 75, 75, al});
+            float r = (eb_birth ? 28.0f : 14.0f) * zoom;
+            DrawLineEx((Vector2){bx - r, by - r}, (Vector2){bx + r, by + r}, eb_birth ? 5.0f : 3.5f, (Color){255, 75, 75, al});
+            DrawLineEx((Vector2){bx - r, by + r}, (Vector2){bx + r, by - r}, eb_birth ? 5.0f : 3.5f, (Color){255, 75, 75, al});
+        }
+        if (eb_birth) {
+            const char* blbl = (s.bflags[i] & BTF_EF_BOSS) ? "BOSS SPAWNING!" : "ELITE SPAWNING!";
+            draw_txt(a, blbl, bx - measure_txt(a, blbl, 14) * 0.5f, by - 46.0f * zoom, 14, (Color){255, 225, 110, 255});
         }
     }
 
@@ -1228,61 +1297,94 @@ static void render_combat_arena(WebApp& app, float alpha) {
         }
     }
 
-    /* 5. Neutral Trees & All 66 Enemies / Elites / Bosses */
-    for (int i = 0; i < (int)s.enemy_used; i++) {
-        unsigned char fl = s.eflags[i];
-        if ((fl & BTF_EF_ALIVE) == 0) continue;
-        float wx = (same_wave && pk.ealive[i]) ? (pk.ex[i] + (s.ex[i] - pk.ex[i]) * alpha) : s.ex[i];
-        float wy = (same_wave && pk.ealive[i]) ? (pk.ey[i] + (s.ey[i] - pk.ey[i]) * alpha) : s.ey[i];
-        float sx = to_sx(wx), sy = to_sy(wy);
-        if (sx < -120 || sx > WIN_W + 120 || sy < -120 || sy > WIN_H + 120) continue;
+    /* 5. Neutral Trees & Enemies (Pass 0 = Trees & Regular Swarm, Pass 1 = Towering Elites & Bosses on top!) */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < (int)s.enemy_used; i++) {
+            unsigned char fl = s.eflags[i];
+            if ((fl & BTF_EF_ALIVE) == 0) continue;
+            bool is_boss  = (fl & BTF_EF_BOSS) != 0;
+            bool is_elite = (fl & BTF_EF_ELITE) != 0;
+            bool is_eb    = is_boss || is_elite;
+            if ((pass == 0 && is_eb) || (pass == 1 && !is_eb)) continue;
 
-        float rad = (float)s.eradius[i];
-        DrawEllipse((int)sx, (int)(sy + rad * 0.72f * zoom), rad * 0.95f * zoom, rad * 0.38f * zoom, (Color){0, 0, 0, 95});
+            float wx = (same_wave && pk.ealive[i]) ? (pk.ex[i] + (s.ex[i] - pk.ex[i]) * alpha) : s.ex[i];
+            float wy = (same_wave && pk.ealive[i]) ? (pk.ey[i] + (s.ey[i] - pk.ey[i]) * alpha) : s.ey[i];
+            float sx = to_sx(wx), sy = to_sy(wy);
+            if (sx < -220 || sx > WIN_W + 220 || sy < -220 || sy > WIN_H + 220) continue;
 
-        if (fl & BTF_EF_NEUTRAL) {
-            Color tint = app.e_hit_flash[i] > 0.0f ? (Color){255, 190, 190, 255} : WHITE;
-            if (a.tree.id > 0) draw_spr(a.tree, sx, sy - 10 * zoom, zoom * 0.88f, 0.0f, false, tint);
-            else DrawCircle((int)sx, (int)sy, rad * zoom, (Color){70, 145, 75, 255});
-            continue;
-        }
+            float rad = (float)s.eradius[i];
+            if (is_eb) {
+                /* Retail Boss / Elite crimson-amber ground presence ring & shadow */
+                float rr = (is_boss ? 68.0f : 58.0f) * zoom;
+                Color rc = is_boss ? (Color){255, 65, 82, 185} : (Color){255, 162, 54, 185};
+                DrawEllipse((int)sx, (int)(sy + 26.0f * zoom), rr * 1.05f, rr * 0.44f, (Color){0, 0, 0, 130});
+                DrawCircleGradient((int)sx, (int)(sy + 8.0f * zoom), rr * 1.35f,
+                                   is_boss ? (Color){255, 55, 75, 68} : (Color){255, 155, 45, 62},
+                                   (Color){0, 0, 0, 0});
+                DrawRing((Vector2){sx, sy + 10.0f * zoom}, std::max(1.0f, rr - 3.0f), rr, 0, 360, 32, rc);
+            } else {
+                DrawEllipse((int)sx, (int)(sy + rad * 0.72f * zoom), rad * 0.95f * zoom, rad * 0.38f * zoom, (Color){0, 0, 0, 95});
+            }
 
-        unsigned short kind = s.ekind[i] < BT_NKINDS ? s.ekind[i] : 24;
-        bool is_boss  = (fl & BTF_EF_BOSS) != 0;
-        bool is_elite = (fl & BTF_EF_ELITE) != 0;
-        bool cursed   = (s.e_armor[i] & BTF_ARM_CURSED) != 0;
+            if (fl & BTF_EF_NEUTRAL) {
+                Color tint = app.e_hit_flash[i] > 0.0f ? (Color){255, 190, 190, 255} : WHITE;
+                if (a.tree.id > 0) draw_spr(a.tree, sx, sy - 10 * zoom, zoom * 0.88f, 0.0f, false, tint);
+                else DrawCircle((int)sx, (int)sy, rad * zoom, (Color){70, 145, 75, 255});
+                continue;
+            }
 
-        if (cursed) {
-            DrawCircleGradient((int)sx, (int)sy, (rad + 14.0f) * zoom, (Color){168, 72, 255, 125}, (Color){70, 220, 210, 0});
-        }
-        if (fl & BTF_EF_CHARGING) {
-            DrawCircleLines((int)sx, (int)sy, (rad + 10.0f) * zoom, (Color){255, 195, 70, 220});
-        }
+            unsigned short kind = s.ekind[i] < BT_NKINDS ? s.ekind[i] : 24;
+            bool cursed = (s.e_armor[i] & BTF_ARM_CURSED) != 0;
 
-        float wob = std::sin(app.anim_clock * 9.0f + i * 1.7f) * 3.5f;
-        Color tint = app.e_hit_flash[i] > 0.0f ? (Color){255, 140, 140, 255}
-                   : (cursed ? (Color){225, 195, 255, 255} : WHITE);
-        Texture2D espr = a.enemies[kind];
-        if (espr.id > 0) {
-            float max_dim = (float)std::max(espr.width, espr.height);
-            float target_px = (is_boss ? 118.0f : (is_elite ? 96.0f : std::max(46.0f, rad * 2.35f)));
-            float esc = zoom * std::min(1.05f, target_px / std::max(1.0f, max_dim));
-            draw_spr(espr, sx, sy - rad * 0.15f * zoom, esc, wob, ipx < wx, tint);
-        } else {
-            Color fc = is_boss ? (Color){225, 65, 80, 255} : (is_elite ? (Color){245, 135, 60, 255} : (Color){185, 95, 115, 255});
-            DrawCircle((int)sx, (int)sy, rad * zoom, fc);
-        }
+            if (cursed) {
+                DrawCircleGradient((int)sx, (int)sy, (rad + 18.0f) * zoom, (Color){168, 72, 255, 135}, (Color){70, 220, 210, 0});
+            }
+            if (fl & BTF_EF_CHARGING) {
+                DrawRing((Vector2){sx, sy}, (rad + 10.0f) * zoom, (rad + 14.0f) * zoom, 0, 360, 24, (Color){255, 205, 70, 235});
+            }
 
-        if (is_boss || is_elite) {
-            float bw = (is_boss ? 86.0f : 68.0f) * zoom;
-            float by = sy - (rad + 24.0f) * zoom;
-            float frac = s.emax_hp[i] > 0.0f ? btf_clampf(s.ehp[i] / s.emax_hp[i], 0.0f, 1.0f) : 0.0f;
-            DrawRectangle((int)(sx - bw * 0.5f - 1), (int)by - 1, (int)bw + 2, 8, (Color){15, 15, 20, 230});
-            DrawRectangle((int)(sx - bw * 0.5f), (int)by, (int)(bw * frac), 6,
-                          is_boss ? (Color){245, 68, 82, 255} : (Color){255, 155, 62, 255});
-            char enm[36];
-            prettify_token(BT_KIND_NAME[kind], enm, sizeof(enm));
-            draw_txt(a, enm, sx - measure_txt(a, enm, 12) * 0.5f, by - 14, 12, (Color){255, 225, 185, 240});
+            float wob = std::sin(app.anim_clock * (is_eb ? 6.5f : 9.0f) + i * 1.7f) * (is_eb ? 2.5f : 3.5f);
+            Color tint = app.e_hit_flash[i] > 0.0f ? (Color){255, 155, 155, 255}
+                       : (cursed ? (Color){225, 195, 255, 255} : WHITE);
+            Texture2D espr = a.enemies[kind];
+            float overhead_y = sy - (rad + 26.0f) * zoom;
+            if (espr.id > 0) {
+                float esc;
+                float draw_y;
+                if (is_boss) {
+                    /* Retail 250x260 Boss PNGs have ~35% top headroom -> native ~0.98x world scale! */
+                    esc = zoom * 0.98f;
+                    draw_y = sy - espr.height * esc * 0.22f;
+                    overhead_y = draw_y - espr.height * esc * 0.38f;
+                } else if (is_elite) {
+                    esc = zoom * 0.90f;
+                    draw_y = sy - espr.height * esc * 0.22f;
+                    overhead_y = draw_y - espr.height * esc * 0.38f;
+                } else {
+                    float max_dim = (float)std::max(espr.width, espr.height);
+                    float target_px = std::max(58.0f, rad * 2.75f);
+                    esc = zoom * std::min(0.82f, target_px / std::max(1.0f, max_dim));
+                    draw_y = sy - rad * 0.15f * zoom;
+                }
+                draw_spr(espr, sx, draw_y, esc, wob, ipx < wx, tint);
+            } else {
+                Color fc = is_boss ? (Color){225, 65, 80, 255} : (is_elite ? (Color){245, 135, 60, 255} : (Color){185, 95, 115, 255});
+                DrawCircle((int)sx, (int)sy, (is_eb ? 56.0f : rad) * zoom, fc);
+                if (is_eb) overhead_y = sy - 68.0f * zoom;
+            }
+
+            if (is_eb) {
+                float bw = std::max(74.0f, (is_boss ? 128.0f : 112.0f) * zoom);
+                float by = overhead_y;
+                float frac = s.emax_hp[i] > 0.0f ? btf_clampf(s.ehp[i] / s.emax_hp[i], 0.0f, 1.0f) : 0.0f;
+                DrawRectangle((int)(sx - bw * 0.5f - 2), (int)by - 2, (int)bw + 4, 11, (Color){12, 12, 18, 240});
+                DrawRectangle((int)(sx - bw * 0.5f), (int)by, (int)(bw * frac), 7,
+                              is_boss ? (Color){248, 62, 78, 255} : (Color){255, 158, 54, 255});
+                char enm[44];
+                prettify_token(BT_KIND_NAME[kind], enm, sizeof(enm));
+                draw_txt(a, enm, sx - measure_txt(a, enm, 14) * 0.5f, by - 17, 14,
+                         is_boss ? (Color){255, 195, 200, 255} : (Color){255, 228, 165, 255});
+            }
         }
     }
 
@@ -1501,22 +1603,84 @@ static void render_combat_arena(WebApp& app, float alpha) {
         draw_txt(a, cb, bx_badge + 10, 149, 14, (Color){255, 215, 95, 255});
     }
 
-    /* 11. Top-Center Retail Wave & Countdown Clock */
+    /* 11. Top-Center Retail Wave, Countdown Clock, & Retail Boss / Elite Health Bar(s) */
     float rem_s = std::max(0.0f, (float)(s.wave_dur_ticks - s.tick) * BT_DT);
     char wtitle[48];
     if (s.cfg_endless && s.wave > 20) snprintf(wtitle, sizeof(wtitle), "WAVE %d  ·  ENDLESS", s.wave);
     else snprintf(wtitle, sizeof(wtitle), "WAVE %d", s.wave);
-    draw_txt(a, wtitle, (WIN_W - measure_txt(a, wtitle, 26)) * 0.5f, 12, 26, RAYWHITE);
+    draw_txt(a, wtitle, (WIN_W - measure_txt(a, wtitle, 25)) * 0.5f, 10, 25, RAYWHITE);
 
-    const char* wsub = s.wave_has_boss ? "BOSS WAVE" : (s.wave_has_elite ? "ELITE WAVE" : (s.wave_has_horde ? "HORDE WAVE" : ""));
+    bool boss_slain = (s.wave_has_boss || s.wave_has_elite) && s.endless_boss_spawned && n_bosses == 0 && n_boss_births == 0;
+    bool boss_incoming = (s.wave_has_boss || s.wave_has_elite) && !s.endless_boss_spawned && n_bosses == 0;
+    const char* wsub = "";
+    Color scol = (Color){255, 175, 75, 255};
+    if (boss_slain) {
+        wsub = s.wave_has_boss ? "BOSSES SLAIN!" : "ELITE SLAIN!";
+        scol = (Color){115, 248, 155, 255};
+    } else if (boss_incoming || n_boss_births > 0) {
+        wsub = s.wave_has_boss ? "BOSSES INCOMING..." : "ELITE INCOMING...";
+        scol = (Color){255, 215, 95, 255};
+    } else if (s.wave_has_boss) {
+        wsub = "BOSS WAVE";
+        scol = (Color){255, 85, 95, 255};
+    } else if (s.wave_has_elite) {
+        wsub = "ELITE WAVE";
+        scol = (Color){255, 175, 75, 255};
+    } else if (s.wave_has_horde) {
+        wsub = "HORDE WAVE";
+        scol = (Color){255, 145, 95, 255};
+    }
     if (wsub[0]) {
-        Color scol = s.wave_has_boss ? (Color){255, 85, 95, 255} : (Color){255, 175, 75, 255};
-        draw_txt(a, wsub, (WIN_W - measure_txt(a, wsub, 14)) * 0.5f, 40, 14, scol);
+        draw_txt(a, wsub, (WIN_W - measure_txt(a, wsub, 13.5f)) * 0.5f, 37, 13.5f, scol);
     }
     char ttxt[16];
     snprintf(ttxt, sizeof(ttxt), "%d", (int)std::ceil(rem_s));
-    draw_txt(a, ttxt, (WIN_W - measure_txt(a, ttxt, 40)) * 0.5f, wsub[0] ? 55 : 42, 40,
+    draw_txt(a, ttxt, (WIN_W - measure_txt(a, ttxt, 36)) * 0.5f, wsub[0] ? 51 : 39, 36,
              rem_s <= 5.0f ? (Color){255, 215, 95, 255} : RAYWHITE);
+
+    /* Retail Brotato Top-Center Boss / Elite Red Health Bars + Off-Screen Edge Pointers */
+    if (n_bosses > 0) {
+        int show_nb = std::min(n_bosses, 3);
+        float bar_w = (show_nb == 1) ? 356.0f : 254.0f;
+        float gap = 12.0f;
+        float tot_w = show_nb * bar_w + (show_nb - 1) * gap;
+        float bx0 = (WIN_W - tot_w) * 0.5f;
+        float by0 = 90.0f;
+        for (int b = 0; b < show_nb; b++) {
+            const BossEntry& be = bosses[b];
+            float rx = bx0 + b * (bar_w + gap);
+            float frac = be.max_hp > 0.0f ? btf_clampf(be.hp / be.max_hp, 0.0f, 1.0f) : 0.0f;
+            DrawRectangleRounded((Rectangle){rx - 2, by0 - 2, bar_w + 4, 24}, 0.25f, 6, (Color){14, 12, 18, 228});
+            DrawRectangleRounded((Rectangle){rx, by0, std::max(4.0f, bar_w * frac), 20}, 0.25f, 6,
+                                 be.is_boss ? (Color){218, 44, 62, 245} : (Color){224, 118, 36, 245});
+            DrawRectangleRoundedLinesEx((Rectangle){rx - 1, by0 - 1, bar_w + 2, 22}, 0.25f, 6, 1.4f,
+                                        be.is_boss ? (Color){255, 130, 140, 215} : (Color){255, 195, 115, 215});
+            char enm[32], bline[64];
+            prettify_token(BT_KIND_NAME[be.kind], enm, sizeof(enm));
+            snprintf(bline, sizeof(bline), "%s   %.0f / %.0f", enm, std::ceil(be.hp), std::ceil(be.max_hp));
+            draw_txt(a, bline, rx + (bar_w - measure_txt(a, bline, 13.0f)) * 0.5f, by0 + 3, 13.0f, RAYWHITE);
+        }
+        for (int b = 0; b < n_bosses; b++) {
+            const BossEntry& be = bosses[b];
+            float bsx = to_sx(be.wx), bsy = to_sy(be.wy);
+            bool under_hud = (bsx < 312.0f && bsy < 150.0f)
+                          || (app.show_brain && bsx > WIN_W - 330.0f && bsy < 224.0f)
+                          || (bsx < 360.0f && bsy > WIN_H - 80.0f);
+            if (under_hud || bsx < 36.0f || bsx > WIN_W - 36.0f || bsy < 36.0f || bsy > WIN_H - 48.0f) {
+                float px_e = btf_clampf(bsx, 68.0f, WIN_W - 68.0f);
+                float py_e = btf_clampf(bsy, 126.0f, WIN_H - 86.0f);
+                char enm[32], tag[44];
+                prettify_token(BT_KIND_NAME[be.kind], enm, sizeof(enm));
+                snprintf(tag, sizeof(tag), ">> %s <<", enm);
+                float tw_e = measure_txt(a, tag, 13.0f) + 18.0f;
+                Rectangle pill = {px_e - tw_e * 0.5f, py_e - 12.0f, tw_e, 24.0f};
+                DrawRectangleRounded(pill, 0.4f, 6, (Color){28, 16, 22, 235});
+                DrawRectangleRoundedLinesEx(pill, 0.4f, 6, 1.8f,
+                                            be.is_boss ? (Color){255, 82, 96, 255} : (Color){255, 172, 66, 255});
+                draw_txt(a, tag, pill.x + 9.0f, pill.y + 5.0f, 13.0f, (Color){255, 225, 155, 255});
+            }
+        }
+    }
 
     /* 12. Bottom-Left 6 Equipped Weapon Cards + Scepter Kill Counters */
     for (int w = 0; w < BT_SLOTS; w++) {
